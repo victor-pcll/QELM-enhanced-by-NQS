@@ -31,6 +31,33 @@ Two points are needed for TDVP to follow ED:
 
 Measured on N=4 (couplings seed 7, T=1, 7 inputs): TDVP within 4e-5 (Z) and 1.2e-4 (X) of ED. Held-out NMSE on `sin(πx)`: 4e-6 (Z), 2e-7 (X), 1e-7 (random RBM), identical for ED and TDVP to two digits.
 
+## Feedback reservoir (exact reference)
+
+`QELM.NQS.qelm.feedback` is the exact (ED) reference of a feedback-driven reservoir for time series, after Kobayashi, Fujii and Yamamoto, PRX Quantum 5, 040325 (2024). Each step resets the reservoir, so the state stays pure; the memory of past inputs is carried only by classical numbers fed back into the Hamiltonian.
+
+1. Encode `x_k ∈ [0, 1]` in the product state `Π_i [cos(θ_k/2)|↑⟩ + e^{iφ} sin(θ_k/2)|↓⟩]`, with `θ_k = π/2 + a_in (π − 2ε)(x_k − 1/2)` (`encoding_angle`, `product_state`).
+2. Evolve for `dt` under `H_fb = −J Σ Z_i Z_{i+1} − h_x Σ X_i − h_fb Σ ⟨Z_i⟩_{k−1} Z_i` (`feedback_hamiltonian`).
+3. Measure `⟨Z_i⟩` and `⟨Z_i Z_{i+1}⟩` (features); feed `⟨Z_i⟩` back. `noise=σ` adds Gaussian sampling noise `σ √(1 − ⟨·⟩²)`.
+
+`FeedbackReservoir(...).run(inputs, z0=..., noise=..., seed=...)` returns the `(K, N + n_bonds)` features. `esp_distance` compares two runs that differ only by the initial feedback (echo state property), and `memory_capacity` returns the short-term memory `R²_d` of a `RidgeReadout` trained on held-out steps.
+
+**Analytic RBM of the encoded state.** In NetKet, `ψ(s) = exp(Σ a_i s_i) Π_j 2cosh(b_j + Σ_i W_ij s_i)` and `s = +1` is `Z = +1`, so `e^{−2a_i} = e^{iφ} tan(θ/2)`, that is `a_i = −ln(tan(θ/2))/2 − iφ/2` (`visible_bias`). `product_state_rbm` uses the hidden structure of `plus_state_rbm` (unit `j` on spin `j`, weight `w = 1`, zero bias) so the state is exact and TDVP is not frozen. θ must stay away from 0 and π.
+
+Measured on N = 8 (open chain, J = h_x = 1, 1300 steps, `memory_capacity` over d = 1..20; ESP over 8 random initial feedbacks, 200 steps):
+
+| a_in | dt | h_fb | ESP | C = Σ R²_d |
+| --- | --- | --- | --- | --- |
+| 1 | 1 | 0 | trivially (no memory) | 0.05 |
+| 1 | 1 | 1 | yes | 0.66 |
+| 0.3 | 1 | 1 | yes | 1.54 |
+| 0.1 | 1 | 1 | yes | 1.72 |
+| 0.1 | 3 | 1 | no (7 of 8 pairs stay apart) | 2.62 (one trajectory, not reproducible) |
+| 0.1 | 1 | 4 | no | 3.02 (same caveat) |
+
+A weak input (θ near π/2) gives more memory, and is also where the RBM is best conditioned (`a_i ≈ 0`). Sampling noise `σ = 10⁻²` (about 10⁴ samples) cuts the memory of the weak-input regime by about 40 %.
+
+`tests/QELM/NQS/qelm/test_feedback.py` (N ≤ 6): Bloch vector of the product state, analytic RBM equal to it (fidelity 1 to 1e-12), `H_fb` against a Kronecker construction, one step against the dense `expm`, `h_x = 0` keeps `⟨Z_i⟩ = cos θ_k` whatever the feedback, `h_fb = 0` has no memory and forgets `z0` at once, feedback creates memory, the weak input trades nonlinearity for memory, ESP in two contracting regimes, broken ESP at `h_fb = 4` (negative control), seeded and bounded noise.
+
 ## Readout
 
 `RidgeReadout(lam).fit(F, y).predict(F)` is ridge regression with an unpenalized bias. It is solved in closed form on centered data, and `lam = 0` gives the minimal-norm least-squares solution.

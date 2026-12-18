@@ -31,6 +31,24 @@ Two points are needed for TDVP to follow ED:
 
 Measured on N=4 (couplings seed 7, T=1, 7 inputs): TDVP within 4e-5 (Z) and 1.2e-4 (X) of ED. Held-out NMSE on `sin(πx)`: 4e-6 (Z), 2e-7 (X), 1e-7 (random RBM), identical for ED and TDVP to two digits.
 
+## Physical trajectories (issue #36)
+
+TDVP is an approximation, and its error depends on the input `x`. To train and test the readout on valid quantum states only, `filter_physical(F_tdvp, F_exact, y, epsilon)` keeps an input when its TDVP features stay within `epsilon` of ED over the whole schedule:
+
+```
+err(x) = max_k |F_tdvp[x, k] - F_exact[x, k]|,   kept  <=>  err(x) < epsilon
+```
+
+The features are `<Z_i>(t_k)` in `[-1, 1]`, so `epsilon` is an absolute error on a Pauli expectation value. `epsilon=None` (default) or `inf` keeps every trajectory. A diverged run (a `nan` or `inf` feature) has `err = nan` and any finite threshold drops it. The function returns the kept features and targets, the mask and the errors, and logs `kept n/N TDVP trajectories, discarded m` at INFO level. It raises if nothing is kept. Apply it to the training and the test set separately:
+
+```python
+kept_train = filter_physical(feature_matrix(r, train), feature_matrix(r, train, method="exact"), y_train, eps, label="train")
+kept_test = filter_physical(feature_matrix(r, test), feature_matrix(r, test, method="exact"), y_test, eps, label="test")
+readout = RidgeReadout(lam).fit(kept_train.features, kept_train.targets)
+```
+
+The Hydra default is `training.tdvp_error_threshold: null` in `conf/training/ridge.yaml`. `trajectory_errors` and `physical_mask` give the errors and the mask alone. On the N=4 reservoir of the tests (T=1), every error is below 2e-4, so a threshold of 1e-3 keeps every input and leaves the readout unchanged.
+
 ## Readout
 
 `RidgeReadout(lam).fit(F, y).predict(F)` is ridge regression with an unpenalized bias. It is solved in closed form on centered data, and `lam = 0` gives the minimal-norm least-squares solution.
@@ -48,6 +66,7 @@ Measured on N=4 (couplings seed 7, T=1, 7 inputs): TDVP within 4e-5 (Z) and 1.2e
 | `test_tdvp_error_grows_with_evolution_time` | Largest TDVP error below 1e-6 up to t=0.1, more than 10 times larger up to t=2, still below 2e-4 |
 | `test_readout_trained_on_ed_transfers_to_tdvp` | A readout trained on ED features moves by at most `‖w‖₁ × max error` on TDVP features |
 | `test_quench.py` | Ground states of `H_0` (`E_0/N = -h`, gap `2h`, zero entanglement), exact RBM `\|+>^N`, Hadamard frame equal to `U H U` and same features in both frames, conserved `<H(x)>(t)` (ED and TDVP), features odd in `h` for the X quench, `J = 0` keeps `<Z_i>` fixed, entanglement grows from 0, TDVP within 3e-4 of ED, negative control `W = 0` misses by more than 0.1, readout NMSE, VMC on `H_0` reaches `E/N = -h` to 1e-3 |
+| `test_filtering.py` | Per-row largest error, strict threshold, targets kept aligned (also multi-output), `None`/`inf` keep everything, `nan`/`inf` trajectories dropped, log line, and on the N=4 reservoir: errors in `(0, 2e-4)`, `epsilon=1e-3` keeps all inputs and gives the same readout |
 | `test_readout.py` | Exact recovery of a linear map, shrinkage with `lam`, unpenalized bias |
 
 Measured on N=4, `h(x) = 1 + x`, `x = 0.3`: the largest error on `<Z_i>` is 1.6e-7 up to t=0.1, 3e-5 up to t=0.5, and 8e-5 up to t=2 and t=4.

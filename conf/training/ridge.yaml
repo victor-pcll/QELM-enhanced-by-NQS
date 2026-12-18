@@ -1,1 +1,5 @@
 name: ridge
+# Issue #36: keep only the inputs whose TDVP features stay within this
+# absolute error of ED, max_k |F_tdvp - F_exact| < threshold, before the
+# ridge readout. null keeps every trajectory.
+tdvp_error_threshold: null

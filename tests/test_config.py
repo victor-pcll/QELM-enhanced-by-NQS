@@ -82,3 +82,10 @@ def test_main_cli_override(tmp_path: Path) -> None:
     assert (tmp_path / "exp" / "checkpoint.npz").is_file()
     assert (tmp_path / "exp" / "nqs_variables.msgpack").is_file()
     assert (tmp_path / "logs" / "main.log").is_file()
+
+
+def test_tdvp_error_threshold_defaults_to_no_filtering() -> None:
+    """Issue #36: the QELM keeps every TDVP trajectory unless asked."""
+    assert _compose().training.tdvp_error_threshold is None
+    cfg = _compose(["training.tdvp_error_threshold=1e-3"])
+    assert cfg.training.tdvp_error_threshold == 1e-3

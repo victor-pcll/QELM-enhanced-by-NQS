@@ -71,3 +71,17 @@ def test_nqs_full_sum_cycle_follows_ed() -> None:
     # alpha = 4, too slow for a unit test (see benchmarks/compare_ed_mps_nqs.py).
     nqs = NQSEngine(reservoir, alpha=1).cycle(theta, z_prev)
     np.testing.assert_allclose(nqs, ed, atol=2e-3)
+
+
+def test_state_vectors_share_netket_basis_order() -> None:
+    # Infidelities between engines are only meaningful if their vectors are
+    # written in the same basis order.
+    reservoir = FeedbackReservoir(n_spins=5, a_in=0.3, phi=0.4)
+    z_prev = np.random.default_rng(3).uniform(-1, 1, 5)
+    theta = float(encoding_angle(0.7, a_in=0.3))
+    ed, mps, nqs = EDEngine(reservoir), MPSEngine(reservoir), NQSEngine(reservoir)
+    for engine in (ed, mps, nqs):
+        engine.cycle(theta, z_prev)
+    reference = ed.last_state_vector()
+    assert abs(np.vdot(reference, mps.last_state_vector())) ** 2 > 1 - 1e-9
+    assert abs(np.vdot(reference, nqs.last_state_vector())) ** 2 > 1 - 1e-3

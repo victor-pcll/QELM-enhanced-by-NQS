@@ -11,6 +11,10 @@ Three cases on the open Ising chain
 2. ``samples``: one cycle from random feedbacks, NQS with Metropolis sampling
    (``n_samples`` in ``--samples``) against ED; error on ``<Z_i>``.
 3. ``scaling``: wall time of one cycle against ``N`` for each engine.
+4. ``diagnostics``: infidelity of MPS and NQS after every cycle (local, from
+   the same feedback as ED, and global, against the ED trajectory) on several
+   seeds; echo state property from several initial feedbacks; Lipschitz
+   constant of the feedback map ``z -> F(x, z)``.
 
 Every run writes ``outputs/compare_ed_mps_nqs/<case>/results.npz`` and a
 figure next to it. Examples::
@@ -262,6 +266,176 @@ def scaling(args: argparse.Namespace) -> None:
     print(f"wrote {out}")
 
 
+def _fidelity_loss(a: np.ndarray, b: np.ndarray) -> float:
+    return float(max(0.0, 1.0 - abs(np.vdot(a, b)) ** 2))
+
+
+def _engines(args: argparse.Namespace, reservoir: FeedbackReservoir) -> dict:
+    return {
+        "ED": EDEngine(reservoir),
+        "MPS": MPSEngine(reservoir),
+        "NQS": NQSEngine(reservoir, alpha=args.alpha, diag_shift=args.nqs_shift),
+    }
+
+
+def diagnostics(args: argparse.Namespace) -> None:
+    """Infidelity per cycle, several seeds, echo state property, Lipschitz constant.
+
+    - For each seed, every engine is driven through ``--cycles`` inputs. After
+      each cycle its state is compared with ED from the same ``(theta_k,
+      z_{k-1})`` (*local* infidelity: the error made in that cycle) and with
+      the state of the ED trajectory (*global*: includes the error fed back).
+    - ESP: ``--esp-inits`` random initial feedbacks, ``--esp-cycles`` cycles;
+      distance of ``<Z>`` to the run started from the first one.
+    - Lipschitz constant of ``z -> F(x, z)`` (the ``<Z_i>`` part): finite
+      differences of size ``--lip-eps`` in random directions at points of the
+      ED trajectory. ESP holds for every input sequence if ``kappa < 1``.
+    """
+    n = args.n
+    reservoir = _reservoir(args, n)
+    out = _out("diagnostics", args.label)
+    results: dict[str, np.ndarray] = {}
+    summary: list[str] = []
+    for seed in args.seeds if "infidelity" in args.parts else []:
+        xs = np.random.default_rng(seed).uniform(0, 1, args.cycles)
+        thetas = encoding_angle(xs, a_in=args.a_in, eps=reservoir.eps)
+        engines = _engines(args, reservoir)
+        ed_ref = EDEngine(reservoir)
+        z = {name: np.zeros(n) for name in engines}
+        feats = {
+            name: np.empty((args.cycles, reservoir.n_features)) for name in engines
+        }
+        local = {name: np.zeros(args.cycles) for name in engines if name != "ED"}
+        glob = {name: np.zeros(args.cycles) for name in engines if name != "ED"}
+        walls = {name: np.zeros(args.cycles) for name in engines}
+        for k, theta in enumerate(thetas):
+            for name in ("ED", "MPS", "NQS"):
+                engine = engines[name]
+                start = time.perf_counter()
+                feats[name][k] = engine.cycle(float(theta), z[name])
+                walls[name][k] = time.perf_counter() - start
+                if name != "ED":
+                    vec = engine.last_state_vector()
+                    ed_ref.cycle(float(theta), z[name])
+                    local[name][k] = _fidelity_loss(ed_ref.last_state_vector(), vec)
+                    glob[name][k] = _fidelity_loss(
+                        engines["ED"].last_state_vector(), vec
+                    )
+            for name in engines:
+                z[name] = np.clip(feats[name][k, :n], -1.0, 1.0)
+            if (k + 1) % max(1, args.cycles // 5) == 0:
+                print(f"  seed {seed}: {k + 1}/{args.cycles} cycles", flush=True)
+        for name in local:
+            mse = np.mean((feats[name][:, :n] - feats["ED"][:, :n]) ** 2, axis=1)
+            results[f"seed{seed}_{name}_local_infidelity"] = local[name]
+            results[f"seed{seed}_{name}_global_infidelity"] = glob[name]
+            results[f"seed{seed}_{name}_mse"] = mse
+            results[f"seed{seed}_{name}_wall"] = walls[name]
+            summary.append(
+                f"seed {seed} {name}: local 1-F median {np.median(local[name]):.1e}"
+                f" max {local[name].max():.1e}; global 1-F max {glob[name].max():.1e};"
+                f" MSE_Z median {np.median(mse):.1e} max {mse.max():.1e}"
+            )
+            print(summary[-1], flush=True)
+
+    # Echo state property.
+    rng = np.random.default_rng(args.seeds[0] + 1000)
+    xs = rng.uniform(0, 1, args.esp_cycles)
+    inits = [rng.uniform(-1, 1, n) for _ in range(args.esp_inits)]
+    for name, engine in (
+        _engines(args, reservoir).items() if "esp" in args.parts else []
+    ):
+        runs = [run_engine(engine, xs, z0=z0).features[:, :n] for z0 in inits]
+        dist = np.array([np.linalg.norm(r - runs[0], axis=1) for r in runs[1:]])
+        results[f"esp_{name}"] = dist
+        summary.append(
+            f"ESP {name}: distance after {args.esp_cycles} cycles, max over"
+            f" {len(inits) - 1} pairs = {dist[:, -1].max():.1e}"
+        )
+        print(summary[-1], flush=True)
+
+    # Lipschitz constant of z -> F(x, z): largest singular value of the
+    # Jacobian d<Z>_k / dz_{k-1} by finite differences, at the same points of
+    # the ED trajectory for every engine. Random directions underestimate it.
+    if "lipschitz" in args.parts:
+        n_traj = max(args.lip_points * 5, 50)
+        xs_l = np.random.default_rng(args.seeds[0]).uniform(0, 1, n_traj)
+        ed_run = run_engine(EDEngine(reservoir), xs_l)
+        picks = rng.choice(np.arange(1, n_traj), size=args.lip_points, replace=False)
+        for name, engine in _engines(args, reservoir).items():
+            eps = args.lip_eps if name == "NQS" else 1e-5
+            kappas = []
+            for k in picks:
+                theta = float(
+                    encoding_angle(xs_l[k], a_in=args.a_in, eps=reservoir.eps)
+                )
+                z0 = ed_run.features[k - 1, :n]
+                f0 = engine.cycle(theta, z0)[:n]
+                jac = np.empty((n, n))
+                for j in range(n):
+                    step = np.zeros(n)
+                    step[j] = eps
+                    jac[:, j] = (engine.cycle(theta, z0 + step)[:n] - f0) / eps
+                kappas.append(np.linalg.svd(jac, compute_uv=False)[0])
+            results[f"lipschitz_{name}"] = np.array(kappas)
+            summary.append(
+                f"Lipschitz {name}: largest singular value of the Jacobian, median"
+                f" {np.median(kappas):.3f}, max {np.max(kappas):.3f}"
+                f" ({args.lip_points} points, step {eps:g})"
+            )
+            print(summary[-1], flush=True)
+
+    np.savez(out / "results.npz", **results)
+    (out / "summary.txt").write_text("\n".join(summary) + "\n")
+
+    if not {"infidelity", "esp"} <= set(args.parts):
+        print(f"wrote {out} (no figure: it needs the infidelity and esp parts)")
+        return
+    fig, axes = plt.subplots(1, 3, figsize=(13, 3.6))
+    for seed in args.seeds:
+        for name in ("MPS", "NQS"):
+            ls = "-" if seed == args.seeds[0] else ":"
+            axes[0].semilogy(
+                np.maximum(results[f"seed{seed}_{name}_local_infidelity"], 1e-16),
+                ls,
+                color=COLORS[name],
+                lw=1,
+                label=f"{name}, seed {seed}"
+                if name == "NQS" or seed == args.seeds[0]
+                else None,
+            )
+            axes[1].semilogy(
+                np.maximum(results[f"seed{seed}_{name}_mse"], 1e-18),
+                ls,
+                color=COLORS[name],
+                lw=1,
+            )
+    axes[0].set_xlabel("cycle k")
+    axes[0].set_ylabel(r"$1-|\langle\psi|\psi_{ED}\rangle|^2$ (local)")
+    axes[0].legend(frameon=False, fontsize=7)
+    axes[1].set_xlabel("cycle k")
+    axes[1].set_ylabel(r"MSE$_Z$ against ED")
+    for name in ("ED", "MPS", "NQS"):
+        dist = results[f"esp_{name}"]
+        for j, row in enumerate(dist):
+            axes[2].semilogy(
+                np.maximum(row, 1e-16),
+                color=COLORS[name],
+                lw=1,
+                label=name if j == 0 else None,
+            )
+    axes[2].set_xlabel("cycle k")
+    axes[2].set_ylabel(r"$\|z_k^{(a)} - z_k^{(b)}\|$")
+    axes[2].legend(frameon=False)
+    fig.suptitle(
+        f"N = {n}, a_in = {args.a_in}, dt = {args.dt}, h_fb = {args.hfb},"
+        f" NQS alpha = {args.alpha}, QGT shift = {args.nqs_shift:g}"
+    )
+    fig.tight_layout()
+    fig.savefig(out / "diagnostics.png", dpi=150)
+    print(f"wrote {out}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="case", required=True)
@@ -295,8 +469,28 @@ def main() -> None:
     p.add_argument("--nqs-max", type=int, default=8)
     p.add_argument("--nqs-samples", type=int, default=None)
     p.add_argument("--repeats", type=int, default=2)
+    p = sub.add_parser("diagnostics", parents=[common])
+    p.add_argument("--n", type=int, default=8)
+    p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
+    p.add_argument("--cycles", type=int, default=100)
+    p.add_argument("--esp-inits", type=int, default=4)
+    p.add_argument("--esp-cycles", type=int, default=40)
+    p.add_argument("--lip-points", type=int, default=8)
+    p.add_argument("--lip-eps", type=float, default=0.05)
+    p.add_argument(
+        "--parts",
+        nargs="+",
+        default=["infidelity", "esp", "lipschitz"],
+        choices=["infidelity", "esp", "lipschitz"],
+    )
     args = parser.parse_args()
-    {"trajectory": trajectory, "samples": samples, "scaling": scaling}[args.case](args)
+    cases = {
+        "trajectory": trajectory,
+        "samples": samples,
+        "scaling": scaling,
+        "diagnostics": diagnostics,
+    }
+    cases[args.case](args)
 
 
 if __name__ == "__main__":

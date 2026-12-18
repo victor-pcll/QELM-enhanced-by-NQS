@@ -72,8 +72,13 @@ class EDEngine:
             vectors @ (np.exp(-1j * energies * r.dt) * (vectors.conj().T @ psi0))
         )
 
+    def last_state_vector(self) -> np.ndarray:
+        """Return ``psi(dt)`` of the last cycle."""
+        return self._last
+
     def cycle(self, theta: float, z_prev: np.ndarray) -> np.ndarray:
-        prob = np.abs(self.state(theta, z_prev)) ** 2
+        self._last = self.state(theta, z_prev)
+        prob = np.abs(self._last) ** 2
         return np.concatenate([self._zdiag @ prob, self._zz @ prob])
 
 
@@ -111,11 +116,23 @@ class MPSEngine:
         tebd = qtn.TEBD(psi0, H, dt=self.trotter_dt, split_opts={"cutoff": self.cutoff})
         tebd.update_to(r.dt, order=4, progbar=False)
         psi = tebd.pt
+        self._last = psi
         self.max_bond = int(psi.max_bond())
         z = [float(np.real(psi.local_expectation(_Z, i))) for i in range(n)]
         zz_op = np.kron(_Z, _Z)
         zz = [float(np.real(psi.local_expectation(zz_op, (i, j)))) for i, j in r.edges]
         return np.array(z + zz)
+
+    def last_state_vector(self) -> np.ndarray:
+        """Return ``psi(dt)`` of the last cycle in NetKet's basis (small ``N``)."""
+        return _mps_vector(self._last)
+
+
+def _mps_vector(psi: Any) -> np.ndarray:
+    # quimb and NetKet share the order: site 0 is the most significant digit
+    # and basis state 0 is Z = +1 (NetKet's all_states() starts at s = +1).
+    vec = np.asarray(psi.to_dense(), dtype=complex).ravel()
+    return vec / np.linalg.norm(vec)
 
 
 @dataclass
@@ -130,9 +147,15 @@ class NQSEngine:
             Metropolis sampling with that many samples for the TDVP and for
             the measured features.
         tdvp_dt: Time step of the integrator (initial step for RK45).
-        integrator: ``None`` picks adaptive ``RK45`` for the exact sum and
-            fixed-step ``RK4`` with Monte Carlo, where the sampling noise
-            makes the adaptive error estimate reject every step.
+        integrator: NetKet Runge-Kutta scheme. Fixed-step ``RK4`` with
+            ``tdvp_dt = 0.01`` by default. Measured on N = 8, ``alpha = 4``, 20
+            cycles of the feedback loop: MSE_Z against ED 3.2e-6 (median) in
+            7.9 s per cycle, as accurate as adaptive ``RK45`` (3.5e-6, 13 s);
+            ``tdvp_dt = 0.02`` is 2x faster but 10x less accurate on
+            ``<Z_i>`` (median 3.9e-5, max 7.8e-4 over 100 cycles), and with
+            Monte Carlo the adaptive error estimate rejects every step.
+        solver: ``"cholesky"`` (default; the shifted QGT is positive
+            definite, about 2.5x faster than the SVD at equal accuracy) or ``"svd"``.
         diag_shift: QGT shift. ``1e-5`` on N = 8, ``alpha = 4``: ``1e-6``
             makes some cycles diverge (error of order 1 on ``<Z_i>``, 4 of
             60 cycles), ``1e-5`` keeps that cycle within 8e-4 of ED and
@@ -145,7 +168,8 @@ class NQSEngine:
     alpha: int = 1
     n_samples: int | None = None
     tdvp_dt: float = 1e-2
-    integrator: str | None = None
+    integrator: str = "RK4"
+    solver: str = "cholesky"
     diag_shift: float = 1e-5
     seed: int = 0
     n_chains: int = 16
@@ -175,11 +199,6 @@ class NQSEngine:
         mc.parameters = exact.parameters
         return mc
 
-    def _integrator_name(self) -> str:
-        if self.integrator is not None:
-            return self.integrator
-        return "RK45" if self.n_samples is None else "RK4"
-
     def evolve(self, theta: float, z_prev: np.ndarray) -> nk.vqs.VariationalState:
         """Return the variational state after one cycle."""
         r = self.reservoir
@@ -187,18 +206,24 @@ class NQSEngine:
         state = self._state(theta)
         H = feedback_hamiltonian(
             r.hilbert, z_prev, J=r.J, hx=r.hx, hfb=r.hfb, edges=r.edges
-        )
+        ).to_jax_operator()  # jax-native connected elements: ~1.5x faster
         driver = nk.experimental.TDVP(
             H,
             state,
-            getattr(nk.experimental.dynamics, self._integrator_name())(dt=self.tdvp_dt),
+            getattr(nk.experimental.dynamics, self.integrator)(dt=self.tdvp_dt),
             qgt=nk.optimizer.qgt.QGTJacobianDense(
                 diag_shift=self.diag_shift, holomorphic=True
             ),
-            linear_solver=nk.optimizer.solver.svd,
+            linear_solver=getattr(nk.optimizer.solver, self.solver),
         )
         driver.run(T=r.dt, show_progress=False, tstops=[r.dt])
+        self._last = state
         return state
+
+    def last_state_vector(self) -> np.ndarray:
+        """Return the normalized ``psi(dt)`` of the last cycle (small ``N``)."""
+        vec = np.array(self._last.to_array(), dtype=complex)
+        return vec / np.linalg.norm(vec)
 
     def cycle(self, theta: float, z_prev: np.ndarray) -> np.ndarray:
         state = self.evolve(theta, z_prev)

@@ -72,14 +72,33 @@ A weak input (θ near π/2) gives more memory, and is also where the RBM is best
 | --- | --- | --- | --- | --- |
 | ED | 1300 | (reference) | 1.716 | 0.007 s |
 | MPS (TEBD) | 1300 | 1.5e-12 | 1.716 | 0.38 s |
-| NQS, full sum, α = 4 | 60 | 2.1e-5 (median 3.7e-6) | not measured (60 cycles) | 31 s |
+| NQS, full sum, α = 4 (RK45, SVD) | 60 | 2.1e-5 (median 3.7e-6) | not measured | 31 s |
+| NQS, full sum, α = 4 (RK4 0.01, Cholesky) | 1300 | 5.8e-5 (median 4.5e-6) | 1.615 | 7.9 s |
 
-Two settings of the NQS engine matter, both found on this benchmark:
+The 60-cycle NQS row was run with adaptive RK45 and an SVD solve; the default is now RK4 with step 0.01 and a Cholesky solve (same accuracy, 8 s per cycle; see `NQSEngine`).
+
+Three settings of the NQS engine matter, all found on this benchmark:
 
 - **α = 4.** With α = 1 the infidelity after one cycle is 8e-2 at N = 8 (3e-2 at α = 2, 8e-5 at α = 4). α = 1 is enough at N = 4.
 - **QGT shift 1e-5.** With 1e-6, 4 cycles of 60 diverge (MSE_Z ≈ 1); the loop then damps the error by about a factor 3 per cycle (the echo state property at work), but the run is wrong. With 1e-5 the error stays below 2.1e-5 with no drift.
+- **RK4 step 0.01.** Step 0.02 keeps the infidelity but is 10 times less accurate on `⟨Z_i⟩` (MSE_Z median 3.9e-5, max 7.8e-4).
 
 `product_state_rbm` gives each copy of a hidden unit a distinct weight (`w / (m + 1)`): identical copies make the QGT singular and the adaptive integrator crawl.
+
+Diagnostics (`diagnostics` case, N = 8, α = 4, QGT shift 1e-5, RK4 step 0.01):
+
+| Quantity | ED | MPS | NQS |
+| --- | --- | --- | --- |
+| Local infidelity per cycle, 3 seeds × 60 cycles (median / max) | reference | 8.7e-11 / 9.0e-11 | 6.2e-4 / 1.2e-3 |
+| Global infidelity against the ED trajectory (max) | reference | 1.0e-10 | 1.3e-3 |
+| MSE_Z against ED (median / max over the 3 seeds) | reference | 2e-13 / 1.1e-12 | 3.2e-6–5.2e-6 / 2.0e-5 |
+| ESP: largest distance after 30 cycles, 4 initial feedbacks | 2.7e-3 | 2.7e-3 | 2.5e-3 (floor ≈ 2e-3 set by the bias) |
+
+No seed diverged with the shift 1e-5. The infidelity does not accumulate: each cycle restarts from an exact state, and the error fed back is damped by the loop.
+
+The Lipschitz constant of the feedback map is the largest singular value of the Jacobian `∂⟨Z⟩_k / ∂z_{k−1}`. By ED at 50 points of a trajectory it is 0.82 (median) and 0.855 (max), below 1, and it matches the contraction rate of the ESP distance (0.81 per cycle). Finite differences along random directions underestimate it (0.57), which is why the script computes the whole Jacobian. On the 8 points of the `diagnostics` case: ED and MPS 0.841 (median) and 0.848 (max); NQS 0.828 and 0.895 (step 0.05, so it also holds the curvature of the map and the variational error).
+
+Memory of the exact-sum NQS over the full series (1300 cycles, 7.9 s per cycle, 2.9 h on the CPU): C_STM = 1.615 against 1.716 for ED (−6 %), with MSE_Z median 4.5e-6 and max 5.8e-5, no divergence. Most of the loss is at delay 1 (R² 0.425 against 0.478). Independent Gaussian noise of the same size (MSE_Z ≈ 4e-6) costs about 20 % in the ED noise study: the NQS error is a smooth bias, which hurts the readout less than noise.
 
 Monte Carlo after one cycle (N = 8, α = 4, QGT shift 1e-3, RK4 with step 1e-2, 2 cycles from random feedbacks; the exact-sum NQS gives MSE_Z = 1.0e-6 on the same cycles):
 
@@ -93,7 +112,7 @@ The error falls more slowly than 1/N_s from 4 000 to 16 000, a sign that the reg
 
 Time per cycle against N (`scaling`): MPS 0.34 s (N = 8), 0.85 s (12), 1.0 s (16), 1.5 s (24); ED 0.008 s (8), 5.1 s (12); NQS exact sum 34 s (8).
 
-`tests/QELM/NQS/qelm/test_feedback_engines.py`: `run_engine` with ED equals `FeedbackReservoir.run`; one MPS cycle and a 15-cycle MPS trajectory within 1e-5 of ED (N = 6); NQS keeps `⟨Z_i⟩ = cos θ` when `h_x = 0`; one exact-sum NQS cycle within 2e-3 of ED (N = 4, α = 1).
+`tests/QELM/NQS/qelm/test_feedback_engines.py`: `run_engine` with ED equals `FeedbackReservoir.run`; one MPS cycle and a 15-cycle MPS trajectory within 1e-5 of ED (N = 6); NQS keeps `⟨Z_i⟩ = cos θ` when `h_x = 0`; one exact-sum NQS cycle within 2e-3 of ED (N = 4, α = 1); ED, MPS and NQS state vectors share NetKet's basis order (fidelity above 1 − 1e-9 for MPS, 1 − 1e-3 for NQS).
 
 ## Readout
 

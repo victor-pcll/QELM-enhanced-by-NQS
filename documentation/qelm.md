@@ -58,6 +58,43 @@ A weak input (θ near π/2) gives more memory, and is also where the RBM is best
 
 `tests/QELM/NQS/qelm/test_feedback.py` (N ≤ 6): Bloch vector of the product state, analytic RBM equal to it (fidelity 1 to 1e-12), `H_fb` against a Kronecker construction, one step against the dense `expm`, `h_x = 0` keeps `⟨Z_i⟩ = cos θ_k` whatever the feedback, `h_fb = 0` has no memory and forgets `z0` at once, feedback creates memory, the weak input trades nonlinearity for memory, ESP in two contracting regimes, broken ESP at `h_fb = 4` (negative control), seeded and bounded noise.
 
+### ED, MPS and NQS engines
+
+`QELM.NQS.qelm.feedback_engines` runs the same cycle with three engines, and `run_engine(engine, inputs)` drives any of them through the loop (feeding back its own `⟨Z_i⟩`) and records the wall time of each cycle:
+
+- `EDEngine`: exact diagonalization, the reference.
+- `MPSEngine`: TEBD on a matrix product state with quimb (4th-order Trotter, step 0.05, cutoff 1e-12), open chains only.
+- `NQSEngine`: the analytic RBM evolved by TDVP with NetKet, summed exactly (`n_samples=None`) or sampled by Metropolis (`n_samples=...`, fixed-step RK4 because the sampling noise makes the adaptive RK45 reject every step).
+
+`benchmarks/compare_ed_mps_nqs.py` compares them (`trajectory`, `samples`, `scaling`; outputs in `outputs/compare_ed_mps_nqs/`). Measured on N = 8, `a_in = 0.1`, `dt = 1`, `h_fb = 1`, 4-core CPU:
+
+| Engine | Cycles | Largest MSE_Z against ED | C_STM | Time per cycle |
+| --- | --- | --- | --- | --- |
+| ED | 1300 | (reference) | 1.716 | 0.007 s |
+| MPS (TEBD) | 1300 | 1.5e-12 | 1.716 | 0.38 s |
+| NQS, full sum, α = 4 | 60 | 2.1e-5 (median 3.7e-6) | not measured (60 cycles) | 31 s |
+
+Two settings of the NQS engine matter, both found on this benchmark:
+
+- **α = 4.** With α = 1 the infidelity after one cycle is 8e-2 at N = 8 (3e-2 at α = 2, 8e-5 at α = 4). α = 1 is enough at N = 4.
+- **QGT shift 1e-5.** With 1e-6, 4 cycles of 60 diverge (MSE_Z ≈ 1); the loop then damps the error by about a factor 3 per cycle (the echo state property at work), but the run is wrong. With 1e-5 the error stays below 2.1e-5 with no drift.
+
+`product_state_rbm` gives each copy of a hidden unit a distinct weight (`w / (m + 1)`): identical copies make the QGT singular and the adaptive integrator crawl.
+
+Monte Carlo after one cycle (N = 8, α = 4, QGT shift 1e-3, RK4 with step 1e-2, 2 cycles from random feedbacks; the exact-sum NQS gives MSE_Z = 1.0e-6 on the same cycles):
+
+| N_samples | MSE_Z against ED (median) | Time per cycle |
+| --- | --- | --- |
+| 1 000 | 6.9e-3 | 76 s |
+| 4 000 | 1.1e-3 | 137 s |
+| 16 000 | 4.9e-4 | 468 s |
+
+The error falls more slowly than 1/N_s from 4 000 to 16 000, a sign that the regularized TDVP bias takes over. Even at 16 000 samples the rms error on `⟨Z_i⟩` (0.022) is above the noise level that halves the memory in the ED study above (σ = 10⁻²), so a Monte Carlo run of the loop needs more samples or a less biased integrator (projected t-VMC, Sinibaldi et al. 2023), and a GPU: a 1300-cycle run at 16 000 samples would take about a week on this CPU.
+
+Time per cycle against N (`scaling`): MPS 0.34 s (N = 8), 0.85 s (12), 1.0 s (16), 1.5 s (24); ED 0.008 s (8), 5.1 s (12); NQS exact sum 34 s (8).
+
+`tests/QELM/NQS/qelm/test_feedback_engines.py`: `run_engine` with ED equals `FeedbackReservoir.run`; one MPS cycle and a 15-cycle MPS trajectory within 1e-5 of ED (N = 6); NQS keeps `⟨Z_i⟩ = cos θ` when `h_x = 0`; one exact-sum NQS cycle within 2e-3 of ED (N = 4, α = 1).
+
 ## Readout
 
 `RidgeReadout(lam).fit(F, y).predict(F)` is ridge regression with an unpenalized bias. It is solved in closed form on centered data, and `lam = 0` gives the minimal-norm least-squares solution.

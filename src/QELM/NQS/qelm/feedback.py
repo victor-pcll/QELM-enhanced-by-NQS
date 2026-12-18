@@ -147,8 +147,11 @@ def product_state_rbm(
 
     No optimization or sampling: the visible bias is set by
     :func:`visible_bias`, hidden biases are zero and hidden unit ``j`` is
-    connected to spin ``j mod N`` with weight ``pair_weight`` (see the module
-    docstring).
+    connected only to spin ``j mod N``, with weight ``pair_weight / (m + 1)``
+    for its copy ``m = j // N`` (see the module docstring). Distinct weights
+    matter for ``alpha > 1``: on N = 8, one cycle at ``alpha = 4`` reaches an
+    infidelity of 8e-5 with them, while identical copies make the QGT
+    singular and the adaptive integrator crawl.
 
     Args:
         hilbert: Spin-1/2 Hilbert space of ``N`` sites.
@@ -170,7 +173,11 @@ def product_state_rbm(
     dtype = params["Dense"]["kernel"].dtype
     n_hidden = int(np.asarray(params["Dense"]["bias"]).size)
     kernel = np.zeros((n, n_hidden))
-    kernel[np.arange(n_hidden) % n, np.arange(n_hidden)] = pair_weight
+    units = np.arange(n_hidden)
+    # Unit j sits on spin j mod N; copy m = j // N gets weight w / (m + 1) so
+    # that no two hidden units are identical (identical units make the QGT
+    # singular and the TDVP flow keeps them identical).
+    kernel[units % n, units] = pair_weight / (1 + units // n)
     state.parameters = {
         "Dense": {
             "bias": jnp.zeros_like(params["Dense"]["bias"]),

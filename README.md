@@ -41,6 +41,7 @@ uv sync
 | `notebooks/02_quench_initialization.ipynb` | Quench initialization from the ground state of a pure field (issue #26) |
 | `notebooks/benchmarks/benchmark_neural_galerkin_2026.ipynb` | Fig. 2 of the time-dependent Neural Galerkin paper: t-NQG vs TDVP vs ED (issue #24) |
 | `notebooks/scratch/` | Local sandbox for throwaway notebooks and scripts (gitignored, only `.gitkeep` is tracked) |
+| `benchmarks/compare_ed_mps_nqs.py` | ED vs MPS (quimb) vs NQS on the feedback reservoir: trajectory, Monte Carlo samples, scaling |
 | `main.py` | Entrypoint. Routes sim type → model → training → evaluation → NetKet setup |
 | `outputs/` | Hydra runs, `outputs/<experiment_name>/<timestamp>/{exp,logs,plots}` (gitignored) |
 

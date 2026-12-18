@@ -42,8 +42,20 @@ err(x) = max_k |F_tdvp[x, k] - F_exact[x, k]|,   kept  <=>  err(x) < epsilon
 The features are `<Z_i>(t_k)` in `[-1, 1]`, so `epsilon` is an absolute error on a Pauli expectation value. `epsilon=None` (default) or `inf` keeps every trajectory. A diverged run (a `nan` or `inf` feature) has `err = nan` and any finite threshold drops it. The function returns the kept features and targets, the mask and the errors, and logs `kept n/N TDVP trajectories, discarded m` at INFO level. It raises if nothing is kept. Apply it to the training and the test set separately:
 
 ```python
-kept_train = filter_physical(feature_matrix(r, train), feature_matrix(r, train, method="exact"), y_train, eps, label="train")
-kept_test = filter_physical(feature_matrix(r, test), feature_matrix(r, test, method="exact"), y_test, eps, label="test")
+kept_train = filter_physical(
+    feature_matrix(r, train),
+    feature_matrix(r, train, method="exact"),
+    y_train,
+    eps,
+    label="train",
+)
+kept_test = filter_physical(
+    feature_matrix(r, test),
+    feature_matrix(r, test, method="exact"),
+    y_test,
+    eps,
+    label="test",
+)
 readout = RidgeReadout(lam).fit(kept_train.features, kept_train.targets)
 ```
 

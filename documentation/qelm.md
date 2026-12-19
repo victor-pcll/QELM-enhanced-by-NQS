@@ -31,6 +31,108 @@ Two points are needed for TDVP to follow ED:
 
 Measured on N=4 (couplings seed 7, T=1, 7 inputs): TDVP within 4e-5 (Z) and 1.2e-4 (X) of ED. Held-out NMSE on `sin(πx)`: 4e-6 (Z), 2e-7 (X), 1e-7 (random RBM), identical for ED and TDVP to two digits.
 
+## Feedback reservoir (exact reference)
+
+`QELM.NQS.qelm.feedback` is the exact (ED) reference of a feedback-driven reservoir for time series, after Kobayashi, Fujii and Yamamoto, PRX Quantum 5, 040325 (2024). Each step resets the reservoir, so the state stays pure; the memory of past inputs is carried only by classical numbers fed back into the Hamiltonian.
+
+1. Encode `x_k ∈ [0, 1]` in the product state `Π_i [cos(θ_k/2)|↑⟩ + e^{iφ} sin(θ_k/2)|↓⟩]`, with `θ_k = π/2 + a_in (π − 2ε)(x_k − 1/2)` (`encoding_angle`, `product_state`).
+2. Evolve for `dt` under `H_fb = −J Σ Z_i Z_{i+1} − h_x Σ X_i − h_fb Σ ⟨Z_i⟩_{k−1} Z_i` (`feedback_hamiltonian`).
+3. Measure `⟨Z_i⟩` and `⟨Z_i Z_{i+1}⟩` (features); feed `⟨Z_i⟩` back. `noise=σ` adds Gaussian sampling noise `σ √(1 − ⟨·⟩²)`.
+
+`FeedbackReservoir(...).run(inputs, z0=..., noise=..., seed=...)` returns the `(K, N + n_bonds)` features. `esp_distance` compares two runs that differ only by the initial feedback (echo state property), and `memory_capacity` returns the short-term memory `R²_d` of a `RidgeReadout` trained on held-out steps.
+
+**Analytic RBM of the encoded state.** In NetKet, `ψ(s) = exp(Σ a_i s_i) Π_j 2cosh(b_j + Σ_i W_ij s_i)` and `s = +1` is `Z = +1`, so `e^{−2a_i} = e^{iφ} tan(θ/2)`, that is `a_i = −ln(tan(θ/2))/2 − iφ/2` (`visible_bias`). `product_state_rbm` uses the hidden structure of `plus_state_rbm` (unit `j` on spin `j`, weight `w = 1`, zero bias) so the state is exact and TDVP is not frozen. θ must stay away from 0 and π.
+
+Measured on N = 8 (open chain, J = h_x = 1, 1300 steps, `memory_capacity` over d = 1..20; ESP over 8 random initial feedbacks, 200 steps):
+
+| a_in | dt | h_fb | ESP | C = Σ R²_d |
+| --- | --- | --- | --- | --- |
+| 1 | 1 | 0 | trivially (no memory) | 0.05 |
+| 1 | 1 | 1 | yes | 0.66 |
+| 0.3 | 1 | 1 | yes | 1.54 |
+| 0.1 | 1 | 1 | yes | 1.72 |
+| 0.1 | 3 | 1 | no (7 of 8 pairs stay apart) | 2.62 (one trajectory, not reproducible) |
+| 0.1 | 1 | 4 | no | 3.02 (same caveat) |
+
+A weak input (θ near π/2) gives more memory, and is also where the RBM is best conditioned (`a_i ≈ 0`). Sampling noise `σ = 10⁻²` (about 10⁴ samples) cuts the memory of the weak-input regime by about 40 %.
+
+`tests/QELM/NQS/qelm/test_feedback.py` (N ≤ 6): Bloch vector of the product state, analytic RBM equal to it (fidelity 1 to 1e-12), `H_fb` against a Kronecker construction, one step against the dense `expm`, `h_x = 0` keeps `⟨Z_i⟩ = cos θ_k` whatever the feedback, `h_fb = 0` has no memory and forgets `z0` at once, feedback creates memory, the weak input trades nonlinearity for memory, ESP in two contracting regimes, broken ESP at `h_fb = 4` (negative control), seeded and bounded noise.
+
+### ED, MPS and NQS engines
+
+`QELM.NQS.qelm.feedback_engines` runs the same cycle with three engines, and `run_engine(engine, inputs)` drives any of them through the loop (feeding back its own `⟨Z_i⟩`) and records the wall time of each cycle:
+
+- `EDEngine`: exact diagonalization, the reference.
+- `MPSEngine`: TEBD on a matrix product state with quimb (4th-order Trotter, step 0.05, cutoff 1e-12), open chains only.
+- `NQSEngine`: the analytic RBM evolved by TDVP with NetKet, summed exactly (`n_samples=None`) or sampled by Metropolis (`n_samples=...`, fixed-step RK4 because the sampling noise makes the adaptive RK45 reject every step).
+
+`benchmarks/compare_ed_mps_nqs.py` compares them (`trajectory`, `samples`, `scaling`; outputs in `outputs/compare_ed_mps_nqs/`). Measured on N = 8, `a_in = 0.1`, `dt = 1`, `h_fb = 1`, 4-core CPU:
+
+| Engine | Cycles | Largest MSE_Z against ED | C_STM | Time per cycle |
+| --- | --- | --- | --- | --- |
+| ED | 1300 | (reference) | 1.716 | 0.007 s |
+| MPS (TEBD) | 1300 | 1.5e-12 | 1.716 | 0.38 s |
+| NQS, full sum, α = 4 (RK45, SVD) | 60 | 2.1e-5 (median 3.7e-6) | not measured | 31 s |
+| NQS, full sum, α = 4 (RK4 0.01, Cholesky) | 1300 | 5.8e-5 (median 4.5e-6) | 1.615 | 7.9 s |
+
+The 60-cycle NQS row was run with adaptive RK45 and an SVD solve; the default is now RK4 with step 0.01 and a Cholesky solve (same accuracy, 8 s per cycle; see `NQSEngine`).
+
+Three settings of the NQS engine matter, all found on this benchmark:
+
+- **α = 4.** With α = 1 the infidelity after one cycle is 8e-2 at N = 8 (3e-2 at α = 2, 8e-5 at α = 4). α = 1 is enough at N = 4.
+- **QGT shift 1e-5.** With 1e-6, 4 cycles of 60 diverge (MSE_Z ≈ 1); the loop then damps the error by about a factor 3 per cycle (the echo state property at work), but the run is wrong. With 1e-5 the error stays below 2.1e-5 with no drift.
+- **RK4 step 0.01.** Step 0.02 keeps the infidelity but is 10 times less accurate on `⟨Z_i⟩` (MSE_Z median 3.9e-5, max 7.8e-4).
+
+`product_state_rbm` gives each copy of a hidden unit a distinct weight (`w / (m + 1)`): identical copies make the QGT singular and the adaptive integrator crawl.
+
+Diagnostics (`diagnostics` case, N = 8, α = 4, QGT shift 1e-5, RK4 step 0.01):
+
+| Quantity | ED | MPS | NQS |
+| --- | --- | --- | --- |
+| Local infidelity per cycle, 3 seeds × 60 cycles (median / max) | reference | 8.7e-11 / 9.0e-11 | 6.2e-4 / 1.2e-3 |
+| Global infidelity against the ED trajectory (max) | reference | 1.0e-10 | 1.3e-3 |
+| MSE_Z against ED (median / max over the 3 seeds) | reference | 2e-13 / 1.1e-12 | 3.2e-6–5.2e-6 / 2.0e-5 |
+| ESP: largest distance after 30 cycles, 4 initial feedbacks | 2.7e-3 | 2.7e-3 | 2.5e-3 (floor ≈ 2e-3 set by the bias) |
+
+No seed diverged with the shift 1e-5. The infidelity does not accumulate: each cycle restarts from an exact state, and the error fed back is damped by the loop.
+
+The Lipschitz constant of the feedback map is the largest singular value of the Jacobian `∂⟨Z⟩_k / ∂z_{k−1}`. By ED at 50 points of a trajectory it is 0.82 (median) and 0.855 (max), below 1, and it matches the contraction rate of the ESP distance (0.81 per cycle). Finite differences along random directions underestimate it (0.57), which is why the script computes the whole Jacobian. On the 8 points of the `diagnostics` case: ED and MPS 0.841 (median) and 0.848 (max); NQS 0.828 and 0.895 (step 0.05, so it also holds the curvature of the map and the variational error).
+
+Memory of the exact-sum NQS over the full series (1300 cycles, 7.9 s per cycle, 2.9 h on the CPU): C_STM = 1.615 against 1.716 for ED (−6 %), with MSE_Z median 4.5e-6 and max 5.8e-5, no divergence. Most of the loss is at delay 1 (R² 0.425 against 0.478). Independent Gaussian noise of the same size (MSE_Z ≈ 4e-6) costs about 20 % in the ED noise study: the NQS error is a smooth bias, which hurts the readout less than noise.
+
+Monte Carlo after one cycle (N = 8, α = 4, QGT shift 1e-3, RK4 with step 1e-2, 2 cycles from random feedbacks; the exact-sum NQS gives MSE_Z = 1.0e-6 on the same cycles):
+
+| N_samples | MSE_Z against ED (median) | Time per cycle |
+| --- | --- | --- |
+| 1 000 | 6.9e-3 | 76 s |
+| 4 000 | 1.1e-3 | 137 s |
+| 16 000 | 4.9e-4 | 468 s |
+
+With the shift 1e-3, the error is the bias of the shift, not the sampling noise: the exact-sum TDVP with the same shift gives MSE_Z = 3.8e-4 on one cycle, the same as 16 000 samples. Exact-sum bias of the shift on that cycle: 3.8e-4 (1e-3), 2.9e-5 (1e-4), 7e-7 (1e-5).
+
+Larger sample budgets (`samples --sampler exact --mc-shift 1e-5`; `ExactSampler` draws independent samples from `|ψ|²`, the best a massive GPU sampler can do, without autocorrelation; 3 cycles, median, RK4 with step 1e-2):
+
+| N_samples per TDVP step | MSE_Z, dynamics | MSE_Z, dynamics + measurement | Infidelity | Time per cycle (CPU) |
+| --- | --- | --- | --- | --- |
+| full sum | 3.4e-7 | 3.4e-7 | 1.0e-3 | 8 s |
+| 4 096 | 9.6e-5 | 3.4e-4 | 3.3e-2 | 65 s |
+| 16 384 | 3.1e-5 | 8.2e-5 | 1.7e-2 | 194 s |
+| 65 536 | 1.9e-5 | 2.6e-5 | 9.3e-3 | 714 s |
+
+"Dynamics" is the exact `⟨Z_i⟩` of the state reached by the Monte Carlo TDVP; the measurement with the same budget adds its shot noise `(1 − ⟨Z⟩²)/N_s ≈ 1/N_s`. The dynamics error falls as `N_s^{-0.59}` (fit `3.4e-7 + 0.011 N_s^{-0.59}`) and the infidelity as `N_s^{-1/2}`, not as `1/N_s`: with a small shift, the noise of the estimated QGT and force is amplified by the inverse of the QGT's small eigenvalues (Hofmann et al., SciPost Phys. 12, 165 (2022)). Figure: `outputs/compare_ed_mps_nqs/samples_exact_ds1e-5/samples.png`.
+
+Memory of ED against independent noise on the features (`FeedbackReservoir.run(noise=σ)`, 1300 cycles, 3 noise seeds, ridge 1e-8): C_STM = 1.716 (σ = 0), 1.635 (σ = 3e-4, MSE 9e-8), 1.552 (1e-3, MSE 1e-6), 1.416 (2e-3, MSE 4e-6), 1.133 (5e-3, MSE 2.5e-5). A ridge of 1e-4 recovers part of the loss only at the smallest noise (1.714 at σ = 3e-4). Noise from cycle to cycle costs much more memory than the smooth bias of the exact-sum NQS (1.615 at MSE 4.5e-6).
+
+Budget needed in the stochastic regime, from these fits: MSE_Z = 1e-6 (C_STM ≈ 1.55) needs about 1.5e7 samples per TDVP step and 1e6 measurement shots; MSE_Z = 4e-6 (C_STM ≈ 1.42) needs about 8e5 samples. At 11 ms per sample per cycle on this CPU, that is 45 h and 2.4 h per cycle; a GPU 30 to 100 times faster (an assumption, not measured here) still needs weeks to months for 1300 cycles at 1e-6. Sampling more is not enough: the `N_s^{-0.59}` law has to be improved, by a regularization that removes noisy QGT directions (signal-to-noise cutoff, Schmitt & Heyl, PRL 125, 100503 (2020)) or by projected t-VMC, which avoids inverting the QGT (Sinibaldi et al., Quantum 7, 1131 (2023)).
+
+Rao-Blackwell estimator of `⟨Z_i⟩` (average over spin `i` given the other spins, `(|ψ(s↑)|² − |ψ(s↓)|²)/(|ψ(s↑)|² + |ψ(s↓)|²)`): unbiased, but on the states of this loop it divides the variance by 2 only, because the spins are correlated after one cycle. Not implemented.
+
+GPU runs: install `jax[cuda12]`, then raise `--samples`, use `--sampler metropolis --n-chains 4096` (or more) for sizes beyond exact enumeration, `--chunk-size` if the memory runs out, and `--meas-samples` to give the cheap measurement a larger budget than the TDVP. `NQSEngine` has the same options (`sampler`, `n_chains`, `chunk_size`, `n_meas_samples`).
+
+Time per cycle against N (`scaling`): MPS 0.34 s (N = 8), 0.85 s (12), 1.0 s (16), 1.5 s (24); ED 0.008 s (8), 5.1 s (12); NQS exact sum 34 s (8).
+
+`tests/QELM/NQS/qelm/test_feedback_engines.py`: `run_engine` with ED equals `FeedbackReservoir.run`; one MPS cycle and a 15-cycle MPS trajectory within 1e-5 of ED (N = 6); NQS keeps `⟨Z_i⟩ = cos θ` when `h_x = 0`; one exact-sum NQS cycle within 2e-3 of ED (N = 4, α = 1); ED, MPS and NQS state vectors share NetKet's basis order (fidelity above 1 − 1e-9 for MPS, 1 − 1e-3 for NQS); one Monte Carlo cycle with the exact sampler (1024 samples for the TDVP, 16 384 for the measurement, N = 4) within 0.04 of ED (measured 1.4e-2) and the measurement budget applied; unknown sampler rejected.
+
 ## Readout
 
 `RidgeReadout(lam).fit(F, y).predict(F)` is ridge regression with an unpenalized bias. It is solved in closed form on centered data, and `lam = 0` gives the minimal-norm least-squares solution.

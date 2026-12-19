@@ -108,11 +108,30 @@ Monte Carlo after one cycle (N = 8, α = 4, QGT shift 1e-3, RK4 with step 1e-2, 
 | 4 000 | 1.1e-3 | 137 s |
 | 16 000 | 4.9e-4 | 468 s |
 
-The error falls more slowly than 1/N_s from 4 000 to 16 000, a sign that the regularized TDVP bias takes over. Even at 16 000 samples the rms error on `⟨Z_i⟩` (0.022) is above the noise level that halves the memory in the ED study above (σ = 10⁻²), so a Monte Carlo run of the loop needs more samples or a less biased integrator (projected t-VMC, Sinibaldi et al. 2023), and a GPU: a 1300-cycle run at 16 000 samples would take about a week on this CPU.
+With the shift 1e-3, the error is the bias of the shift, not the sampling noise: the exact-sum TDVP with the same shift gives MSE_Z = 3.8e-4 on one cycle, the same as 16 000 samples. Exact-sum bias of the shift on that cycle: 3.8e-4 (1e-3), 2.9e-5 (1e-4), 7e-7 (1e-5).
+
+Larger sample budgets (`samples --sampler exact --mc-shift 1e-5`; `ExactSampler` draws independent samples from `|ψ|²`, the best a massive GPU sampler can do, without autocorrelation; 3 cycles, median, RK4 with step 1e-2):
+
+| N_samples per TDVP step | MSE_Z, dynamics | MSE_Z, dynamics + measurement | Infidelity | Time per cycle (CPU) |
+| --- | --- | --- | --- | --- |
+| full sum | 3.4e-7 | 3.4e-7 | 1.0e-3 | 8 s |
+| 4 096 | 9.6e-5 | 3.4e-4 | 3.3e-2 | 65 s |
+| 16 384 | 3.1e-5 | 8.2e-5 | 1.7e-2 | 194 s |
+| 65 536 | 1.9e-5 | 2.6e-5 | 9.3e-3 | 714 s |
+
+"Dynamics" is the exact `⟨Z_i⟩` of the state reached by the Monte Carlo TDVP; the measurement with the same budget adds its shot noise `(1 − ⟨Z⟩²)/N_s ≈ 1/N_s`. The dynamics error falls as `N_s^{-0.59}` (fit `3.4e-7 + 0.011 N_s^{-0.59}`) and the infidelity as `N_s^{-1/2}`, not as `1/N_s`: with a small shift, the noise of the estimated QGT and force is amplified by the inverse of the QGT's small eigenvalues (Hofmann et al., SciPost Phys. 12, 165 (2022)). Figure: `outputs/compare_ed_mps_nqs/samples_exact_ds1e-5/samples.png`.
+
+Memory of ED against independent noise on the features (`FeedbackReservoir.run(noise=σ)`, 1300 cycles, 3 noise seeds, ridge 1e-8): C_STM = 1.716 (σ = 0), 1.635 (σ = 3e-4, MSE 9e-8), 1.552 (1e-3, MSE 1e-6), 1.416 (2e-3, MSE 4e-6), 1.133 (5e-3, MSE 2.5e-5). A ridge of 1e-4 recovers part of the loss only at the smallest noise (1.714 at σ = 3e-4). Noise from cycle to cycle costs much more memory than the smooth bias of the exact-sum NQS (1.615 at MSE 4.5e-6).
+
+Budget needed in the stochastic regime, from these fits: MSE_Z = 1e-6 (C_STM ≈ 1.55) needs about 1.5e7 samples per TDVP step and 1e6 measurement shots; MSE_Z = 4e-6 (C_STM ≈ 1.42) needs about 8e5 samples. At 11 ms per sample per cycle on this CPU, that is 45 h and 2.4 h per cycle; a GPU 30 to 100 times faster (an assumption, not measured here) still needs weeks to months for 1300 cycles at 1e-6. Sampling more is not enough: the `N_s^{-0.59}` law has to be improved, by a regularization that removes noisy QGT directions (signal-to-noise cutoff, Schmitt & Heyl, PRL 125, 100503 (2020)) or by projected t-VMC, which avoids inverting the QGT (Sinibaldi et al., Quantum 7, 1131 (2023)).
+
+Rao-Blackwell estimator of `⟨Z_i⟩` (average over spin `i` given the other spins, `(|ψ(s↑)|² − |ψ(s↓)|²)/(|ψ(s↑)|² + |ψ(s↓)|²)`): unbiased, but on the states of this loop it divides the variance by 2 only, because the spins are correlated after one cycle. Not implemented.
+
+GPU runs: install `jax[cuda12]`, then raise `--samples`, use `--sampler metropolis --n-chains 4096` (or more) for sizes beyond exact enumeration, `--chunk-size` if the memory runs out, and `--meas-samples` to give the cheap measurement a larger budget than the TDVP. `NQSEngine` has the same options (`sampler`, `n_chains`, `chunk_size`, `n_meas_samples`).
 
 Time per cycle against N (`scaling`): MPS 0.34 s (N = 8), 0.85 s (12), 1.0 s (16), 1.5 s (24); ED 0.008 s (8), 5.1 s (12); NQS exact sum 34 s (8).
 
-`tests/QELM/NQS/qelm/test_feedback_engines.py`: `run_engine` with ED equals `FeedbackReservoir.run`; one MPS cycle and a 15-cycle MPS trajectory within 1e-5 of ED (N = 6); NQS keeps `⟨Z_i⟩ = cos θ` when `h_x = 0`; one exact-sum NQS cycle within 2e-3 of ED (N = 4, α = 1); ED, MPS and NQS state vectors share NetKet's basis order (fidelity above 1 − 1e-9 for MPS, 1 − 1e-3 for NQS).
+`tests/QELM/NQS/qelm/test_feedback_engines.py`: `run_engine` with ED equals `FeedbackReservoir.run`; one MPS cycle and a 15-cycle MPS trajectory within 1e-5 of ED (N = 6); NQS keeps `⟨Z_i⟩ = cos θ` when `h_x = 0`; one exact-sum NQS cycle within 2e-3 of ED (N = 4, α = 1); ED, MPS and NQS state vectors share NetKet's basis order (fidelity above 1 − 1e-9 for MPS, 1 − 1e-3 for NQS); one Monte Carlo cycle with the exact sampler (1024 samples for the TDVP, 16 384 for the measurement, N = 4) within 0.04 of ED (measured 1.4e-2) and the measurement budget applied; unknown sampler rejected.
 
 ## Readout
 

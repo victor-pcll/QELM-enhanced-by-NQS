@@ -85,3 +85,32 @@ def test_state_vectors_share_netket_basis_order() -> None:
     reference = ed.last_state_vector()
     assert abs(np.vdot(reference, mps.last_state_vector())) ** 2 > 1 - 1e-9
     assert abs(np.vdot(reference, nqs.last_state_vector())) ** 2 > 1 - 1e-3
+
+
+def test_nqs_exact_sampler_with_separate_measurement_budget() -> None:
+    # Independent draws from |psi|^2 for the TDVP (1024 samples) and a larger
+    # budget for the measured features. dt = 0.2 keeps the test short.
+    reservoir = FeedbackReservoir(n_spins=4, a_in=0.1, hfb=1.0, dt=0.2)
+    z_prev = np.random.default_rng(4).uniform(-1, 1, 4)
+    theta = float(encoding_angle(0.3, a_in=0.1))
+    ed = EDEngine(reservoir).cycle(theta, z_prev)
+    engine = NQSEngine(
+        reservoir,
+        alpha=1,
+        n_samples=1024,
+        sampler="exact",
+        n_meas_samples=16384,
+        seed=1,
+    )
+    nqs = engine.cycle(theta, z_prev)
+    assert engine._last.n_samples == 16384
+    # shot noise of one feature: sqrt((1 - <Z>^2) / 16384) <= 7.8e-3;
+    # measured largest error over 12 features, seeds 0-3: 1.1e-2 to 1.4e-2
+    np.testing.assert_allclose(nqs, ed, atol=0.04)
+
+
+def test_nqs_rejects_unknown_sampler() -> None:
+    reservoir = FeedbackReservoir(n_spins=4)
+    engine = NQSEngine(reservoir, n_samples=64, sampler="gibbs")
+    with pytest.raises(ValueError, match="unknown sampler"):
+        engine.cycle(float(encoding_angle(0.5)), np.zeros(4))

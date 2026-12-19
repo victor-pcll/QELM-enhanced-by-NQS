@@ -161,7 +161,17 @@ class NQSEngine:
             60 cycles), ``1e-5`` keeps that cycle within 8e-4 of ED and
             ``1e-4`` biases it by 4e-3.
         seed: Seed of the sampler; the chain seed advances every cycle.
-        n_chains: Metropolis chains (Monte Carlo only).
+        n_chains: Metropolis chains (Monte Carlo only). On a GPU, use many
+            chains (thousands) with few samples each.
+        sampler: ``"metropolis"`` (local Metropolis, scales to any ``N``) or
+            ``"exact"`` (independent draws from ``|psi|^2`` by enumeration,
+            small ``N`` only): the noise floor of an ideal, uncorrelated
+            sampler.
+        chunk_size: Samples per forward pass (bounds memory for large
+            ``n_samples``); ``None`` evaluates all at once.
+        n_meas_samples: Samples for the measured features at ``t = dt``;
+            ``None`` uses ``n_samples``. Measuring is much cheaper than a TDVP
+            step, so it can take a larger budget.
     """
 
     reservoir: FeedbackReservoir
@@ -173,6 +183,9 @@ class NQSEngine:
     diag_shift: float = 1e-5
     seed: int = 0
     n_chains: int = 16
+    sampler: str = "metropolis"
+    chunk_size: int | None = None
+    n_meas_samples: int | None = None
     _calls: int = field(default=0, init=False)
 
     def __post_init__(self) -> None:
@@ -187,12 +200,20 @@ class NQSEngine:
         exact = product_state_rbm(r.hilbert, theta, r.phi, alpha=self.alpha)
         if self.n_samples is None:
             return exact
-        sampler = nk.sampler.MetropolisLocal(r.hilbert, n_chains=self.n_chains)
+        if self.sampler == "metropolis":
+            sampler = nk.sampler.MetropolisLocal(r.hilbert, n_chains=self.n_chains)
+            discard = max(16, self.n_samples // (4 * self.n_chains))
+        elif self.sampler == "exact":
+            sampler = nk.sampler.ExactSampler(r.hilbert)
+            discard = 0
+        else:
+            raise ValueError(f"unknown sampler {self.sampler!r}")
         mc = nk.vqs.MCState(
             sampler,
             exact.model,
             n_samples=self.n_samples,
-            n_discard_per_chain=max(16, self.n_samples // (4 * self.n_chains)),
+            n_discard_per_chain=discard,
+            chunk_size=self.chunk_size,
             seed=self.seed,
             sampler_seed=self.seed + self._calls,
         )
@@ -228,6 +249,8 @@ class NQSEngine:
     def cycle(self, theta: float, z_prev: np.ndarray) -> np.ndarray:
         state = self.evolve(theta, z_prev)
         if isinstance(state, nk.vqs.MCState):
+            if self.n_meas_samples is not None:
+                state.n_samples = self.n_meas_samples
             state.reset()  # fresh samples at t = dt
         values = [
             float(np.real(state.expect(op).mean)) for op in self._z_ops + self._zz_ops

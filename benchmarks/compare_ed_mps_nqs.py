@@ -8,8 +8,12 @@ Three cases on the open Ising chain
    ``MSE_Z(k) = mean_i (<Z_i>_engine - <Z_i>_ED)^2`` along the trajectory and
    the memory curve ``R^2(tau)`` with ``C_STM = sum_tau R^2(tau)`` for every
    engine whose run is long enough.
-2. ``samples``: one cycle from random feedbacks, NQS with Metropolis sampling
-   (``n_samples`` in ``--samples``) against ED; error on ``<Z_i>``.
+2. ``samples``: one cycle from random feedbacks, NQS Monte Carlo
+   (``n_samples`` in ``--samples``, ``--sampler exact`` for independent draws
+   or ``metropolis``) against ED; error on ``<Z_i>`` split into dynamics and
+   measurement, and fit ``B + A N_s^-p``. On a GPU (``pip install
+   "jax[cuda12]"``), raise ``--samples`` and ``--n-chains`` and set
+   ``--chunk-size`` if memory runs out.
 3. ``scaling``: wall time of one cycle against ``N`` for each engine.
 4. ``diagnostics``: infidelity of MPS and NQS after every cycle (local, from
    the same feedback as ED, and global, against the ED trajectory) on several
@@ -176,7 +180,16 @@ def trajectory(args: argparse.Namespace) -> None:
 
 
 def samples(args: argparse.Namespace) -> None:
+    """One cycle from random feedbacks: NQS Monte Carlo against ED.
+
+    Splits the error on ``<Z_i>`` into the dynamics (exact ``<Z_i>`` of the
+    variational state after a Monte Carlo TDVP, ``MSE_dyn``) and the total,
+    which adds the shot noise of the measurement with ``--meas-samples``
+    (``MSE_tot``). Also reports the full-sum TDVP at the same shift (bias of
+    the shift alone) and fits ``MSE_dyn = B + A N_s^-p``.
+    """
     reservoir = _reservoir(args, args.n)
+    n = args.n
     rng = np.random.default_rng(args.seed)
     cases = [
         (
@@ -185,45 +198,119 @@ def samples(args: argparse.Namespace) -> None:
         )
         for _ in range(args.cycles)
     ]
+    zdiag = reservoir.z_diagonals()
     ed = EDEngine(reservoir)
-    refs = np.array([ed.cycle(theta, z) for theta, z in cases])
-    exact = NQSEngine(reservoir, alpha=args.alpha, diag_shift=args.nqs_shift)
-    variational = np.array([exact.cycle(theta, z) for theta, z in cases])
-    rows = {"full_sum": variational}
-    walls = {}
+    refs, ref_vecs = [], []
+    for theta, z in cases:
+        refs.append(ed.cycle(theta, z))
+        ref_vecs.append(ed.last_state_vector())
+    refs_arr = np.array(refs)
+
+    def run(engine: NQSEngine) -> dict[str, np.ndarray]:
+        tot, dyn, infid, wall = [], [], [], []
+        for (theta, z), ref, vec in zip(cases, refs_arr, ref_vecs, strict=True):
+            start = time.perf_counter()
+            measured = engine.cycle(theta, z)
+            wall.append(time.perf_counter() - start)
+            psi = engine.last_state_vector()
+            tot.append(np.mean((measured[:n] - ref[:n]) ** 2))
+            dyn.append(np.mean((zdiag @ np.abs(psi) ** 2 - ref[:n]) ** 2))
+            infid.append(1 - abs(np.vdot(vec, psi)) ** 2)
+        return {
+            "mse_tot": np.array(tot),
+            "mse_dyn": np.array(dyn),
+            "infidelity": np.array(infid),
+            "wall": np.array(wall),
+        }
+
+    full = run(NQSEngine(reservoir, alpha=args.alpha, diag_shift=args.mc_shift))
+    print(
+        f"full sum, shift {args.mc_shift:g}: MSE_dyn median "
+        f"{np.median(full['mse_dyn']):.2e}",
+        flush=True,
+    )
+    results = {"full_sum": full}
     for ns in args.samples:
         engine = NQSEngine(
-            reservoir, alpha=args.alpha, n_samples=ns, diag_shift=args.mc_shift
+            reservoir,
+            alpha=args.alpha,
+            n_samples=ns,
+            diag_shift=args.mc_shift,
+            sampler=args.sampler,
+            n_chains=args.n_chains,
+            chunk_size=args.chunk_size,
+            n_meas_samples=args.meas_samples,
+            seed=args.seed,
         )
-        values, times = [], []
-        for theta, z in cases:
-            start = time.perf_counter()
-            values.append(engine.cycle(theta, z))
-            times.append(time.perf_counter() - start)
-        rows[str(ns)] = np.array(values)
-        walls[str(ns)] = np.array(times)
-        print(f"n_samples = {ns}: {np.median(times):.1f} s per cycle", flush=True)
-    n = args.n
-    mse = {k: np.mean((v[:, :n] - refs[:, :n]) ** 2, axis=1) for k, v in rows.items()}
-    for k, v in mse.items():
-        print(f"{k}: MSE_Z median {np.median(v):.2e}, max {v.max():.2e}")
+        res = run(engine)
+        results[str(ns)] = res
+        print(
+            f"n_samples = {ns}: MSE_dyn median {np.median(res['mse_dyn']):.2e}, "
+            f"MSE_tot median {np.median(res['mse_tot']):.2e}, infidelity median "
+            f"{np.median(res['infidelity']):.2e}, "
+            f"{np.median(res['wall']):.1f} s per cycle",
+            flush=True,
+        )
+    ns_arr = np.array(args.samples, dtype=float)
+    bias = float(np.median(full["mse_dyn"]))
+    excess = np.array([np.median(results[str(s)]["mse_dyn"]) for s in args.samples])
+    # power law MSE_dyn - B = A N_s^-p (p = 1 for unbiased, independent noise)
+    slope, log_amp = np.polyfit(
+        np.log(ns_arr), np.log(np.maximum(excess - bias, 1e-300)), 1
+    )
+    power, amp = float(-slope), float(np.exp(log_amp))
+    print(f"fit MSE_dyn = {bias:.2e} + {amp:.3g} N_s^-{power:.2f}")
     out = _out("samples", args.label)
     np.savez(
         out / "results.npz",
-        ed=refs,
-        **{f"nqs_{k}": v for k, v in rows.items()},
-        **{f"mse_{k}": v for k, v in mse.items()},
-        **{f"wall_{k}": v for k, v in walls.items()},
+        ed=refs_arr,
+        n_samples=ns_arr,
+        fit=np.array([bias, amp, power]),
+        **{f"{k}_{key}": v for k, res in results.items() for key, v in res.items()},
     )
-    fig, ax = plt.subplots(figsize=(4.5, 3.6))
-    ns = np.array(args.samples, dtype=float)
-    med = [np.median(mse[str(s)]) for s in args.samples]
-    ax.loglog(ns, med, "o-", color=COLORS["NQS"], label="NQS Monte Carlo")
-    ax.loglog(ns, med[0] * ns[0] / ns, "--", color="gray", label=r"$\propto 1/N_s$")
-    ax.axhline(np.median(mse["full_sum"]), color="k", ls=":", label="NQS full sum")
-    ax.set_xlabel(r"$N_{\mathrm{samples}}$")
+    fig, (ax, ax_f) = plt.subplots(1, 2, figsize=(9, 3.8))
+    for key, marker, label in [
+        ("mse_dyn", "o-", "dynamics (exact $\\langle Z\\rangle$ of the state)"),
+        ("mse_tot", "s--", "dynamics + measurement"),
+    ]:
+        med = [np.median(results[str(s)][key]) for s in args.samples]
+        ax.loglog(ns_arr, med, marker, color=COLORS["NQS"], label=label)
+    grid = np.geomspace(ns_arr.min(), max(ns_arr.max(), 1e6), 50)
+    ax.loglog(
+        grid,
+        bias + amp * grid**-power,
+        ":",
+        color="gray",
+        label=f"{bias:.1e} + {amp:.2g} $N_s^{{-{power:.2f}}}$",
+    )
+    ax.loglog(grid, 1 / grid, "-", color="gray", lw=0.6, label="$1/N_s$ (shot noise)")
+    ax.axhline(bias, color="k", ls=":", lw=0.8, label="full sum, same shift")
+    ax.set_xlabel(r"$N_{\mathrm{samples}}$ per TDVP step")
     ax.set_ylabel(r"median MSE$_Z$ after one cycle")
-    ax.legend(frameon=False)
+    ax.legend(frameon=False, fontsize=7)
+    infid = np.array([np.median(results[str(s)]["infidelity"]) for s in args.samples])
+    ax_f.loglog(ns_arr, infid, "o-", color=COLORS["NQS"], label="Monte Carlo TDVP")
+    ax_f.loglog(
+        ns_arr,
+        infid[0] * np.sqrt(ns_arr[0] / ns_arr),
+        ":",
+        color="gray",
+        label=r"$\propto N_s^{-1/2}$",
+    )
+    ax_f.loglog(
+        ns_arr,
+        infid[0] * ns_arr[0] / ns_arr,
+        "--",
+        color="gray",
+        label=r"$\propto 1/N_s$",
+    )
+    ax_f.axhline(
+        np.median(full["infidelity"]), color="k", ls=":", lw=0.8, label="full sum"
+    )
+    ax_f.set_xlabel(r"$N_{\mathrm{samples}}$ per TDVP step")
+    ax_f.set_ylabel(r"median $1-|\langle\psi|\psi_{ED}\rangle|^2$")
+    ax_f.legend(frameon=False, fontsize=7)
+    fig.suptitle(f"N = {n}, {args.sampler} sampler, QGT shift {args.mc_shift:g}")
     fig.tight_layout()
     fig.savefig(out / "samples.png", dpi=150)
     print(f"wrote {out}")
@@ -462,7 +549,11 @@ def main() -> None:
     p.add_argument("--n", type=int, default=8)
     p.add_argument("--samples", type=int, nargs="+", default=[1000, 10000])
     p.add_argument("--cycles", type=int, default=5)
-    p.add_argument("--mc-shift", type=float, default=1e-4)
+    p.add_argument("--mc-shift", type=float, default=1e-5)
+    p.add_argument("--sampler", choices=["metropolis", "exact"], default="exact")
+    p.add_argument("--n-chains", type=int, default=16)
+    p.add_argument("--chunk-size", type=int, default=None)
+    p.add_argument("--meas-samples", type=int, default=None)
     p = sub.add_parser("scaling", parents=[common])
     p.add_argument("--sizes", type=int, nargs="+", default=[8, 12, 16, 24])
     p.add_argument("--ed-max", type=int, default=12)

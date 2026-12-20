@@ -125,13 +125,27 @@ Memory of ED against independent noise on the features (`FeedbackReservoir.run(n
 
 Budget needed in the stochastic regime, from these fits: MSE_Z = 1e-6 (C_STM ≈ 1.55) needs about 1.5e7 samples per TDVP step and 1e6 measurement shots; MSE_Z = 4e-6 (C_STM ≈ 1.42) needs about 8e5 samples. At 11 ms per sample per cycle on this CPU, that is 45 h and 2.4 h per cycle; a GPU 30 to 100 times faster (an assumption, not measured here) still needs weeks to months for 1300 cycles at 1e-6. Sampling more is not enough: the `N_s^{-0.59}` law has to be improved, by a regularization that removes noisy QGT directions (signal-to-noise cutoff, Schmitt & Heyl, PRL 125, 100503 (2020)) or by projected t-VMC, which avoids inverting the QGT (Sinibaldi et al., Quantum 7, 1131 (2023)).
 
+Alternatives to the scalar shift (`NQSEngine(tdvp=...)`, N = 8, α = 4, exact sampler, same cycles as above):
+
+| Method | Samples | MSE_Z, dynamics | Infidelity | Time per cycle (CPU) |
+| --- | --- | --- | --- | --- |
+| Standard TDVP, shift 1e-5 (3 cycles) | 4 096 / 16 384 | 9.6e-5 / 3.1e-5 | 3.3e-2 / 1.7e-2 | 65 s / 194 s |
+| Schmitt & Heyl SNR filter, `snr_atol = 4`, no shift (3 cycles) | 4 096 / 16 384 | 5.9e-5 / 6.2e-5 | 4.5e-2 / 2.0e-2 | ≈ 100 s / 270 s |
+| Projected t-VMC, order 6, `proj_dt = 0.1`, 30 SR steps per factor (1 cycle) | 4 096 / 16 384 | 6.6e-5 / 8.0e-5 | 2.2e-2 / 1.9e-2 | 593 s / 1714 s |
+| Projected t-VMC, exact sum (1 cycle) | — | 3.1e-6 | 6.9e-5 | 101 s |
+
+- SNR filter (`tdvp="schmitt"`, NetKet `TDVPSchmitt`): the best threshold on one cycle at 4 096 samples is 4 (MSE_Z 9.9e-5, 5.9e-5, 6.6e-5, 1.7e-4 for 1, 4, 8, 16); a relative eigenvalue cutoff of 1e-5 or more is worse (4e-3 at 1e-3). The error stops decreasing from 4 096 to 16 384 samples: the modes it cuts carry part of the dynamics, which sets a floor near 6e-5.
+- Projected t-VMC (`tdvp="projected"`, NetKet `Infidelity_SR`): without sampling it is the most accurate integrator here (infidelity 1e-9 on N = 4, α = 1, against an error of 4.9e-4 on the features for the standard TDVP; 6.9e-5 on N = 8). The order of the product expansion matters: order 4 at `proj_dt = 0.1` stops at an infidelity of 5e-3 on N = 8 (spectral width of `H_fb` ≈ 23, so `proj_dt ‖H‖ ≈ 2`), order 6 reaches 7e-6. With 4 096 or 16 384 samples, each factor reaches a small estimated infidelity (median 1e-5 and 4e-6), but the state after one cycle is as far from ED as with the standard TDVP, at 9 times the cost: the stochastic errors of the 60 optimizations add up and the in-sample estimate of the infidelity understates them.
+
+Neither method changes the conclusion above at these budgets. Remaining levers, not tested: fewer parameters per sample (α = 1 or 2 with Monte Carlo), fresh samples to check each projected factor, and a learning-rate schedule in the projected optimizations.
+
 Rao-Blackwell estimator of `⟨Z_i⟩` (average over spin `i` given the other spins, `(|ψ(s↑)|² − |ψ(s↓)|²)/(|ψ(s↑)|² + |ψ(s↓)|²)`): unbiased, but on the states of this loop it divides the variance by 2 only, because the spins are correlated after one cycle. Not implemented.
 
 GPU runs: install `jax[cuda12]`, then raise `--samples`, use `--sampler metropolis --n-chains 4096` (or more) for sizes beyond exact enumeration, `--chunk-size` if the memory runs out, and `--meas-samples` to give the cheap measurement a larger budget than the TDVP. `NQSEngine` has the same options (`sampler`, `n_chains`, `chunk_size`, `n_meas_samples`).
 
 Time per cycle against N (`scaling`): MPS 0.34 s (N = 8), 0.85 s (12), 1.0 s (16), 1.5 s (24); ED 0.008 s (8), 5.1 s (12); NQS exact sum 34 s (8).
 
-`tests/QELM/NQS/qelm/test_feedback_engines.py`: `run_engine` with ED equals `FeedbackReservoir.run`; one MPS cycle and a 15-cycle MPS trajectory within 1e-5 of ED (N = 6); NQS keeps `⟨Z_i⟩ = cos θ` when `h_x = 0`; one exact-sum NQS cycle within 2e-3 of ED (N = 4, α = 1); ED, MPS and NQS state vectors share NetKet's basis order (fidelity above 1 − 1e-9 for MPS, 1 − 1e-3 for NQS); one Monte Carlo cycle with the exact sampler (1024 samples for the TDVP, 16 384 for the measurement, N = 4) within 0.04 of ED (measured 1.4e-2) and the measurement budget applied; unknown sampler rejected.
+`tests/QELM/NQS/qelm/test_feedback_engines.py`: `run_engine` with ED equals `FeedbackReservoir.run`; one MPS cycle and a 15-cycle MPS trajectory within 1e-5 of ED (N = 6); NQS keeps `⟨Z_i⟩ = cos θ` when `h_x = 0`; one exact-sum NQS cycle within 2e-3 of ED (N = 4, α = 1); ED, MPS and NQS state vectors share NetKet's basis order (fidelity above 1 − 1e-9 for MPS, 1 − 1e-3 for NQS); one Monte Carlo cycle with the exact sampler (1024 samples for the TDVP, 16 384 for the measurement, N = 4) within 0.04 of ED (measured 1.4e-2) and the measurement budget applied; unknown sampler rejected; `taylor_roots` rebuilds the exponential series (orders 1, 2, 4, 6) and the product expansion converges as `dt^4` at order 4; one projected cycle on N = 4 has an infidelity below 1e-7 (measured 1e-9).
 
 ## Readout
 

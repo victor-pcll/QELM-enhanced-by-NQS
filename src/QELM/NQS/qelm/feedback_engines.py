@@ -21,6 +21,7 @@ measured ``<Z_i>`` back, and records the wall time of every cycle.
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -135,6 +136,20 @@ def _mps_vector(psi: Any) -> np.ndarray:
     return vec / np.linalg.norm(vec)
 
 
+def taylor_roots(order: int) -> np.ndarray:
+    """Return the roots ``r_k`` of ``sum_{j <= order} x^j / j!``.
+
+    ``prod_k (1 - x / r_k)`` is the Taylor polynomial of ``exp(x)`` of degree
+    ``order``, so with ``x = -i dt H`` the product of the factors
+    ``1 + i dt H / r_k`` approximates ``exp(-i dt H)`` with a local error
+    ``O(dt^(order + 1))``.
+    """
+    if order < 1:
+        raise ValueError(f"order must be >= 1, got {order}.")
+    coeffs = [1 / math.factorial(j) for j in range(order + 1)]
+    return np.asarray(np.polynomial.polynomial.polyroots(coeffs), dtype=complex)
+
+
 @dataclass
 class NQSEngine:
     """TDVP cycle on the analytic RBM of the encoded state (NetKet).
@@ -172,6 +187,27 @@ class NQSEngine:
         n_meas_samples: Samples for the measured features at ``t = dt``;
             ``None`` uses ``n_samples``. Measuring is much cheaper than a TDVP
             step, so it can take a larger budget.
+        tdvp: ``"standard"`` (shifted QGT, ``diag_shift``, ``solver``),
+            ``"projected"`` (see ``proj_dt``) or ``"schmitt"`` (Monte Carlo
+            only): eigendecomposition of the QGT
+            with each eigenmode of the force damped by
+            ``1 / (1 + (snr_atol / SNR_k)^6)`` and by the smooth cutoff
+            ``rcond_smooth`` on small eigenvalues (Schmitt & Heyl,
+            PRL 125, 100503 (2020)).
+        snr_atol: SNR threshold of the ``"schmitt"`` regularization.
+        rcond_smooth: Relative eigenvalue cutoff of ``"schmitt"``.
+        proj_dt: ``tdvp="projected"`` is projected t-VMC (Sinibaldi et al.,
+            Quantum 7, 1131 (2023)): ``exp(-i H proj_dt)`` is written as the
+            product of the ``proj_order`` factors ``1 + i proj_dt H / r_k``,
+            with ``r_k`` the roots of the degree-``proj_order`` Taylor
+            polynomial of ``exp``, and each factor is applied by minimizing
+            the infidelity to ``(1 + i proj_dt H / r_k) |psi_old>`` with
+            ``proj_iters`` natural-gradient steps (learning rate ``proj_lr``,
+            shift ``proj_shift``). No QGT inversion enters the equation of
+            motion; it only preconditions the optimizer. On N = 8 the
+            discretization alone costs an infidelity of 5e-3 at order 4 and
+            7e-6 at order 6 (``proj_dt = 0.1``).
+        proj_order, proj_iters, proj_lr, proj_shift: See ``proj_dt``.
     """
 
     reservoir: FeedbackReservoir
@@ -186,6 +222,14 @@ class NQSEngine:
     sampler: str = "metropolis"
     chunk_size: int | None = None
     n_meas_samples: int | None = None
+    tdvp: str = "standard"
+    snr_atol: float = 1.0
+    rcond_smooth: float = 1e-8
+    proj_dt: float = 0.1
+    proj_order: int = 6
+    proj_iters: int = 30
+    proj_lr: float = 0.5
+    proj_shift: float = 1e-4
     _calls: int = field(default=0, init=False)
 
     def __post_init__(self) -> None:
@@ -225,21 +269,84 @@ class NQSEngine:
         r = self.reservoir
         self._calls += 1
         state = self._state(theta)
+        if self.tdvp == "projected":
+            self._evolve_projected(state, z_prev)
+            self._last = state
+            return state
         H = feedback_hamiltonian(
             r.hilbert, z_prev, J=r.J, hx=r.hx, hfb=r.hfb, edges=r.edges
         ).to_jax_operator()  # jax-native connected elements: ~1.5x faster
-        driver = nk.experimental.TDVP(
-            H,
-            state,
-            getattr(nk.experimental.dynamics, self.integrator)(dt=self.tdvp_dt),
-            qgt=nk.optimizer.qgt.QGTJacobianDense(
-                diag_shift=self.diag_shift, holomorphic=True
-            ),
-            linear_solver=getattr(nk.optimizer.solver, self.solver),
-        )
+        integrator = getattr(nk.experimental.dynamics, self.integrator)(dt=self.tdvp_dt)
+        driver: nk.experimental.driver.TDVP | nk.experimental.driver.TDVPSchmitt
+        if self.tdvp == "schmitt":
+            if not isinstance(state, nk.vqs.MCState):
+                raise ValueError("tdvp='schmitt' needs Monte Carlo (n_samples).")
+            driver = nk.experimental.driver.TDVPSchmitt(
+                H,
+                state,
+                integrator,
+                holomorphic=True,
+                diag_shift=self.diag_shift,
+                rcond_smooth=self.rcond_smooth,
+                snr_atol=self.snr_atol,
+            )
+        elif self.tdvp == "standard":
+            driver = nk.experimental.TDVP(
+                H,
+                state,
+                integrator,
+                qgt=nk.optimizer.qgt.QGTJacobianDense(
+                    diag_shift=self.diag_shift, holomorphic=True
+                ),
+                linear_solver=getattr(nk.optimizer.solver, self.solver),
+            )
+        else:
+            raise ValueError(f"unknown tdvp {self.tdvp!r}")
         driver.run(T=r.dt, show_progress=False, tstops=[r.dt])
         self._last = state
         return state
+
+    def _evolve_projected(
+        self, state: nk.vqs.VariationalState, z_prev: np.ndarray
+    ) -> None:
+        r = self.reservoir
+        H = feedback_hamiltonian(
+            r.hilbert, z_prev, J=r.J, hx=r.hx, hfb=r.hfb, edges=r.edges
+        )
+        one = nk.operator.LocalOperator(r.hilbert, constant=1.0, dtype=complex)
+        coeffs = taylor_roots(self.proj_order)
+        n_steps = int(round(r.dt / self.proj_dt))
+        if not np.isclose(n_steps * self.proj_dt, r.dt):
+            raise ValueError("proj_dt must divide the cycle duration dt.")
+        for step in range(n_steps):
+            for k, root in enumerate(coeffs):
+                factor = one + (1j * self.proj_dt / root) * H
+                target = self._frozen_copy(state, step * len(coeffs) + k)
+                driver = nk.driver.Infidelity_SR(
+                    target,
+                    nk.optimizer.Sgd(self.proj_lr),
+                    operator=factor,
+                    diag_shift=self.proj_shift,
+                    variational_state=state,
+                    use_ntk=False,
+                )
+                driver.run(self.proj_iters, show_progress=False)
+
+    def _frozen_copy(
+        self, state: nk.vqs.VariationalState, index: int
+    ) -> nk.vqs.VariationalState:
+        if isinstance(state, nk.vqs.MCState):
+            copy = nk.vqs.MCState(
+                state.sampler,
+                state.model,
+                n_samples=state.n_samples,
+                seed=self.seed + index,
+                sampler_seed=self.seed + 7919 * self._calls + index,
+            )
+        else:
+            copy = nk.vqs.FullSumState(state.hilbert, state.model)
+        copy.parameters = state.parameters
+        return copy
 
     def last_state_vector(self) -> np.ndarray:
         """Return the normalized ``psi(dt)`` of the last cycle (small ``N``)."""

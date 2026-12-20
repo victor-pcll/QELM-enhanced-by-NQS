@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 
@@ -11,6 +13,7 @@ from QELM.NQS.qelm.feedback_engines import (
     MPSEngine,
     NQSEngine,
     run_engine,
+    taylor_roots,
 )
 
 
@@ -114,3 +117,52 @@ def test_nqs_rejects_unknown_sampler() -> None:
     engine = NQSEngine(reservoir, n_samples=64, sampler="gibbs")
     with pytest.raises(ValueError, match="unknown sampler"):
         engine.cycle(float(encoding_angle(0.5)), np.zeros(4))
+
+
+@pytest.mark.parametrize("order", [1, 2, 4, 6])
+def test_taylor_roots_rebuild_the_exponential_series(order: int) -> None:
+    roots = taylor_roots(order)
+    # prod_k (1 - x / r_k) must expand to sum_j x^j / j!
+    poly = np.array([1.0 + 0j])
+    for root in roots:
+        poly = np.polynomial.polynomial.polymul(poly, [1.0, -1.0 / root])
+    expected = [1 / math.factorial(j) for j in range(order + 1)]
+    np.testing.assert_allclose(poly, expected, atol=1e-12)
+
+
+def test_product_expansion_converges_at_its_order() -> None:
+    # Applying the factors 1 + i dt H / r_k to a vector: the error of the
+    # whole evolution to t = 1 falls as dt^order (global order).
+    reservoir = FeedbackReservoir(n_spins=4, a_in=0.1, hfb=1.0)
+    H = reservoir.static_hamiltonian()
+    psi0 = np.ones(16, dtype=complex) / 4
+    w, V = np.linalg.eigh(H)
+    exact = V @ (np.exp(-1j * w) * (V.conj().T @ psi0))
+    errors = []
+    for dt in (0.1, 0.05):
+        psi = psi0.copy()
+        for _ in range(round(1 / dt)):
+            for root in taylor_roots(4):
+                psi = psi + (1j * dt / root) * (H @ psi)
+        errors.append(np.linalg.norm(psi - exact))
+    # measured ratio 16.4 (2^4 = 16)
+    assert 12 < errors[0] / errors[1] < 20
+
+
+def test_nqs_projected_cycle_follows_ed() -> None:
+    # Projected t-VMC, exact sum, order 6, proj_dt = 0.1, 30 iterations.
+    reservoir = FeedbackReservoir(n_spins=4, a_in=0.1, hfb=1.0)
+    rng = np.random.default_rng(2)
+    z_prev = rng.uniform(-1, 1, 4)
+    theta = float(encoding_angle(0.8, a_in=0.1))
+    ed = EDEngine(reservoir)
+    ed_features = ed.cycle(theta, z_prev)
+    engine = NQSEngine(reservoir, alpha=1, tdvp="projected")
+    nqs = engine.cycle(theta, z_prev)
+    infidelity = (
+        1 - abs(np.vdot(ed.last_state_vector(), engine.last_state_vector())) ** 2
+    )
+    # measured: infidelity 1e-9, largest feature error 1.8e-5, against 4.9e-4
+    # for the standard TDVP on the same cycle (test above)
+    assert infidelity < 1e-7
+    np.testing.assert_allclose(nqs, ed_features, atol=2e-4)

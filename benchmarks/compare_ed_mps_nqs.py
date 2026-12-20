@@ -223,9 +223,12 @@ def samples(args: argparse.Namespace) -> None:
             "wall": np.array(wall),
         }
 
-    full = run(NQSEngine(reservoir, alpha=args.alpha, diag_shift=args.mc_shift))
+    # Schmitt's regularization needs samples: the exact-sum reference then
+    # uses the standard TDVP with --nqs-shift.
+    full_shift = args.mc_shift if args.tdvp == "standard" else args.nqs_shift
+    full = run(NQSEngine(reservoir, alpha=args.alpha, diag_shift=full_shift))
     print(
-        f"full sum, shift {args.mc_shift:g}: MSE_dyn median "
+        f"full sum, shift {full_shift:g}: MSE_dyn median "
         f"{np.median(full['mse_dyn']):.2e}",
         flush=True,
     )
@@ -241,6 +244,9 @@ def samples(args: argparse.Namespace) -> None:
             chunk_size=args.chunk_size,
             n_meas_samples=args.meas_samples,
             seed=args.seed,
+            tdvp=args.tdvp,
+            snr_atol=args.snr_atol,
+            rcond_smooth=args.rcond_smooth,
         )
         res = run(engine)
         results[str(ns)] = res
@@ -284,7 +290,7 @@ def samples(args: argparse.Namespace) -> None:
         label=f"{bias:.1e} + {amp:.2g} $N_s^{{-{power:.2f}}}$",
     )
     ax.loglog(grid, 1 / grid, "-", color="gray", lw=0.6, label="$1/N_s$ (shot noise)")
-    ax.axhline(bias, color="k", ls=":", lw=0.8, label="full sum, same shift")
+    ax.axhline(bias, color="k", ls=":", lw=0.8, label=f"full sum, shift {full_shift:g}")
     ax.set_xlabel(r"$N_{\mathrm{samples}}$ per TDVP step")
     ax.set_ylabel(r"median MSE$_Z$ after one cycle")
     ax.legend(frameon=False, fontsize=7)
@@ -310,7 +316,12 @@ def samples(args: argparse.Namespace) -> None:
     ax_f.set_xlabel(r"$N_{\mathrm{samples}}$ per TDVP step")
     ax_f.set_ylabel(r"median $1-|\langle\psi|\psi_{ED}\rangle|^2$")
     ax_f.legend(frameon=False, fontsize=7)
-    fig.suptitle(f"N = {n}, {args.sampler} sampler, QGT shift {args.mc_shift:g}")
+    reg = (
+        f"SNR cutoff {args.snr_atol:g}"
+        if args.tdvp == "schmitt"
+        else f"QGT shift {args.mc_shift:g}"
+    )
+    fig.suptitle(f"N = {n}, {args.sampler} sampler, {reg}")
     fig.tight_layout()
     fig.savefig(out / "samples.png", dpi=150)
     print(f"wrote {out}")
@@ -554,6 +565,9 @@ def main() -> None:
     p.add_argument("--n-chains", type=int, default=16)
     p.add_argument("--chunk-size", type=int, default=None)
     p.add_argument("--meas-samples", type=int, default=None)
+    p.add_argument("--tdvp", choices=["standard", "schmitt"], default="standard")
+    p.add_argument("--snr-atol", type=float, default=4.0)
+    p.add_argument("--rcond-smooth", type=float, default=1e-8)
     p = sub.add_parser("scaling", parents=[common])
     p.add_argument("--sizes", type=int, nargs="+", default=[8, 12, 16, 24])
     p.add_argument("--ed-max", type=int, default=12)

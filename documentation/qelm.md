@@ -76,6 +76,17 @@ QGT of the encoded state at t = 0 (exact sum, no shift): rank 36 for α = 1 and 
 
 NQS exact sum (α = 4, RK4 step 1e-2, shift 1e-5), 30 cycles from step 200: MSE_Z median 3.2e-7, max 7.4e-7, 8.2 s per cycle (11.3 s for the first, with compilation), against 4.5e-6 for the feedback in H.
 
+NQS exact sum over the full series (1300 cycles, 6.7 s per cycle, 2.5 h): MSE_Z median 2.9e-7, max 1.2e-5, but C_STM = 1.348 against 2.498 for ED (R² at delay 1: 0.45 against 0.89). The memory of ED sits in directions of small variance: the ⟨Z_i Z_{i+1}⟩ features fluctuate by 2e-3 (std over the series) and the NQS error on them is 7e-4. With a larger ridge, ED loses it too (C_STM 2.009, 1.544, 1.209 at ridge 1e-6, 1e-4, 1e-3; NQS 1.350, 1.366, 1.214).
+
+Noise on the features (ED, `run(noise=σ)`, 3 seeds, ridge 1e-8):
+
+| σ | 0 | 1e-4 | 3e-4 | 1e-3 | 3e-3 |
+| --- | --- | --- | --- | --- | --- |
+| Angle feedback, fixed H_0 (a_in = 0.1, a_fb = 0.7) | 2.498 | 1.724 | 1.343 | 1.011 | 0.764 |
+| Feedback in H (h_fb = 1, centered a_in = 0.1) | 1.716 | 1.651 | 1.635 | 1.552 | 1.292 |
+
+The angle feedback stores more memory without noise but loses it at σ = 1e-4 already; with 10⁶ measurement shots (σ = 1e-3) it keeps 1.01, against 1.55 for the feedback in H.
+
 ### ED, MPS and NQS engines
 
 `QELM.NQS.qelm.feedback_engines` runs the same cycle with three engines, and `run_engine(engine, inputs)` drives any of them through the loop (feeding back its own `⟨Z_i⟩`) and records the wall time of each cycle:

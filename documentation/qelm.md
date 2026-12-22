@@ -56,7 +56,25 @@ Measured on N = 8 (open chain, J = h_x = 1, 1300 steps, `memory_capacity` over d
 
 A weak input (θ near π/2) gives more memory, and is also where the RBM is best conditioned (`a_i ≈ 0`). Sampling noise `σ = 10⁻²` (about 10⁴ samples) cuts the memory of the weak-input regime by about 40 %.
 
-`tests/QELM/NQS/qelm/test_feedback.py` (N ≤ 6): Bloch vector of the product state, analytic RBM equal to it (fidelity 1 to 1e-12), `H_fb` against a Kronecker construction, one step against the dense `expm`, `h_x = 0` keeps `⟨Z_i⟩ = cos θ_k` whatever the feedback, `h_fb = 0` has no memory and forgets `z0` at once, feedback creates memory, the weak input trades nonlinearity for memory, ESP in two contracting regimes, broken ESP at `h_fb = 4` (negative control), seeded and bounded noise.
+`tests/QELM/NQS/qelm/test_feedback.py` (N ≤ 6): Bloch vector of the product state, analytic RBM equal to it (fidelity 1 to 1e-12), `H_fb` against a Kronecker construction, one step against the dense `expm`, `h_x = 0` keeps `⟨Z_i⟩ = cos θ_k` whatever the feedback, `h_fb = 0` has no memory and forgets `z0` at once, feedback creates memory, the weak input trades nonlinearity for memory, ESP in two contracting regimes, broken ESP at `h_fb = 4` (negative control), seeded and bounded noise; angle feedback with fixed `H_0`: one step against `expm(-i Δt H_0)` on the per-site product state, memory (C_STM 1.56 on N = 6) and ESP (distance divided by 3e3 in 30 cycles), gains that could reach a pole rejected.
+
+### Fixed H_0, feedback in the angles
+
+`FeedbackReservoir(hfb=0, a_fb=..., input_encoding="linear")` keeps `H_0 = -J Σ Z_i Z_{i+1} - h_x Σ X_i` fixed and prepares site `i` at `θ_i = π/2 + a_in x_k + a_fb ⟨Z_i⟩_{k−1}` (`angles(x, z)`; `input_encoding="centered"` keeps `encoding_angle(x) + a_fb z`). ED diagonalizes `H_0` once; `run_engine` passes one angle per site to the ED, MPS and NQS engines. Angles that could reach a pole (`|θ − π/2| ≥ π/2` for some input and feedback) are rejected.
+
+Measured on N = 8, J = h_x = 1, Δt = 1, a_in = 0.1, a_fb = 0.7 (ED, 1300 inputs, washout 200, 700 training steps, ridge 1e-8):
+
+| Quantity | Fixed H_0, angle feedback | Feedback in H (h_fb = 1, centered a_in = 0.1) |
+| --- | --- | --- |
+| C_STM | 2.498 | 1.716 |
+| Lipschitz constant σ_max(∂⟨Z⟩_k/∂z_{k−1}), 50 points | 0.814 (median), 0.815 (max) | 0.820, 0.855 |
+| ESP: largest distance after 30 cycles, 8 initial feedbacks | 6.0e-4 | 1.2e-3 |
+
+Scan at a_in = 0.1: C_STM = 1.648, 2.196, 2.589, 2.242, 1.915, 1.592, 1.401 for a_fb = 0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4 (0.042 without feedback). At a_fb = 0.7: 2.837, 2.498, 2.111, 1.867 for a_in = 0.05, 0.1, 0.2, 0.3. The centered encoding at a_in = 0.1 (input amplitude 0.29 instead of 0.1) gives 1.577: the input amplitude, not the centering, sets the difference.
+
+QGT of the encoded state at t = 0 (exact sum, no shift): rank 36 for α = 1 and α = 4 (296 parameters), the same at θ_i = π/2 and at typical angles. The spread of the hidden weights does not lift the null space at a product state. On its support the condition number is 1.0 to 2.8; with the shift 1e-5 it is about 3e5, which Cholesky handles.
+
+NQS exact sum (α = 4, RK4 step 1e-2, shift 1e-5), 30 cycles from step 200: MSE_Z median 3.2e-7, max 7.4e-7, 8.2 s per cycle (11.3 s for the first, with compilation), against 4.5e-6 for the feedback in H.
 
 ### ED, MPS and NQS engines
 
@@ -145,7 +163,7 @@ GPU runs: install `jax[cuda12]`, then raise `--samples`, use `--sampler metropol
 
 Time per cycle against N (`scaling`): MPS 0.34 s (N = 8), 0.85 s (12), 1.0 s (16), 1.5 s (24); ED 0.008 s (8), 5.1 s (12); NQS exact sum 34 s (8).
 
-`tests/QELM/NQS/qelm/test_feedback_engines.py`: `run_engine` with ED equals `FeedbackReservoir.run`; one MPS cycle and a 15-cycle MPS trajectory within 1e-5 of ED (N = 6); NQS keeps `⟨Z_i⟩ = cos θ` when `h_x = 0`; one exact-sum NQS cycle within 2e-3 of ED (N = 4, α = 1); ED, MPS and NQS state vectors share NetKet's basis order (fidelity above 1 − 1e-9 for MPS, 1 − 1e-3 for NQS); one Monte Carlo cycle with the exact sampler (1024 samples for the TDVP, 16 384 for the measurement, N = 4) within 0.04 of ED (measured 1.4e-2) and the measurement budget applied; unknown sampler rejected; `taylor_roots` rebuilds the exponential series (orders 1, 2, 4, 6) and the product expansion converges as `dt^4` at order 4; one projected cycle on N = 4 has an infidelity below 1e-7 (measured 1e-9).
+`tests/QELM/NQS/qelm/test_feedback_engines.py`: `run_engine` with ED equals `FeedbackReservoir.run`; one MPS cycle and a 15-cycle MPS trajectory within 1e-5 of ED (N = 6); NQS keeps `⟨Z_i⟩ = cos θ` when `h_x = 0`; one exact-sum NQS cycle within 2e-3 of ED (N = 4, α = 1); ED, MPS and NQS state vectors share NetKet's basis order (fidelity above 1 − 1e-9 for MPS, 1 − 1e-3 for NQS); one Monte Carlo cycle with the exact sampler (1024 samples for the TDVP, 16 384 for the measurement, N = 4) within 0.04 of ED (measured 1.4e-2) and the measurement budget applied; unknown sampler rejected; `taylor_roots` rebuilds the exponential series (orders 1, 2, 4, 6) and the product expansion converges as `dt^4` at order 4; one projected cycle on N = 4 has an infidelity below 1e-7 (measured 1e-9); with angle feedback and fixed H_0, ED and MPS through `run_engine` reproduce `FeedbackReservoir.run` (1e-12 and 1e-5, N = 6).
 
 ## Readout
 

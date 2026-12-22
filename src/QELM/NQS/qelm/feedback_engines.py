@@ -32,7 +32,6 @@ from numpy.typing import ArrayLike
 
 from QELM.NQS.qelm.feedback import (
     FeedbackReservoir,
-    encoding_angle,
     feedback_hamiltonian,
     product_state,
     product_state_rbm,
@@ -47,7 +46,7 @@ class CycleEngine(Protocol):
 
     reservoir: FeedbackReservoir
 
-    def cycle(self, theta: float, z_prev: np.ndarray) -> np.ndarray: ...
+    def cycle(self, theta: float | np.ndarray, z_prev: np.ndarray) -> np.ndarray: ...
 
 
 @dataclass
@@ -63,11 +62,16 @@ class EDEngine:
         bonds = np.array(r.edges)
         self._zz = self._zdiag[bonds[:, 0]] * self._zdiag[bonds[:, 1]]
 
-    def state(self, theta: float, z_prev: np.ndarray) -> np.ndarray:
+    def state(self, theta: float | np.ndarray, z_prev: np.ndarray) -> np.ndarray:
         """Return ``psi(dt)`` as a vector in NetKet's basis."""
         r = self.reservoir
-        H = self._H0 - r.hfb * np.diag(np.asarray(z_prev) @ self._zdiag)
-        energies, vectors = np.linalg.eigh(H)
+        if r.hfb == 0:  # fixed H_0: diagonalize once
+            if not hasattr(self, "_eig0"):
+                self._eig0 = np.linalg.eigh(self._H0)
+            energies, vectors = self._eig0
+        else:
+            H = self._H0 - r.hfb * np.diag(np.asarray(z_prev) @ self._zdiag)
+            energies, vectors = np.linalg.eigh(H)
         psi0 = product_state(r.hilbert, theta, r.phi)
         return np.asarray(
             vectors @ (np.exp(-1j * energies * r.dt) * (vectors.conj().T @ psi0))
@@ -77,7 +81,7 @@ class EDEngine:
         """Return ``psi(dt)`` of the last cycle."""
         return self._last
 
-    def cycle(self, theta: float, z_prev: np.ndarray) -> np.ndarray:
+    def cycle(self, theta: float | np.ndarray, z_prev: np.ndarray) -> np.ndarray:
         self._last = self.state(theta, z_prev)
         prob = np.abs(self._last) ** 2
         return np.concatenate([self._zdiag @ prob, self._zz @ prob])
@@ -103,15 +107,17 @@ class MPSEngine:
         if self.reservoir.pbc:
             raise ValueError("MPSEngine supports open chains only.")
 
-    def cycle(self, theta: float, z_prev: np.ndarray) -> np.ndarray:
+    def cycle(self, theta: float | np.ndarray, z_prev: np.ndarray) -> np.ndarray:
         import quimb.tensor as qtn
 
         r = self.reservoir
         n = r.n_spins
-        site = np.array(
-            [np.cos(theta / 2), np.exp(1j * r.phi) * np.sin(theta / 2)], dtype=complex
-        )
-        psi0 = qtn.MPS_product_state([site] * n)
+        angles = np.broadcast_to(np.asarray(theta, dtype=float), (n,))
+        sites = [
+            np.array([np.cos(t / 2), np.exp(1j * r.phi) * np.sin(t / 2)], dtype=complex)
+            for t in angles
+        ]
+        psi0 = qtn.MPS_product_state(sites)
         one_site = {i: -r.hx * _X - r.hfb * float(z_prev[i]) * _Z for i in range(n)}
         H = qtn.LocalHam1D(n, H2=-r.J * np.kron(_Z, _Z), H1=one_site)
         tebd = qtn.TEBD(psi0, H, dt=self.trotter_dt, split_opts={"cutoff": self.cutoff})
@@ -239,7 +245,7 @@ class NQSEngine:
         self._z_ops = [sz(hi, i) for i in range(r.n_spins)]
         self._zz_ops = [sz(hi, i) @ sz(hi, j) for i, j in r.edges]
 
-    def _state(self, theta: float) -> nk.vqs.VariationalState:
+    def _state(self, theta: float | np.ndarray) -> nk.vqs.VariationalState:
         r = self.reservoir
         exact = product_state_rbm(r.hilbert, theta, r.phi, alpha=self.alpha)
         if self.n_samples is None:
@@ -264,7 +270,9 @@ class NQSEngine:
         mc.parameters = exact.parameters
         return mc
 
-    def evolve(self, theta: float, z_prev: np.ndarray) -> nk.vqs.VariationalState:
+    def evolve(
+        self, theta: float | np.ndarray, z_prev: np.ndarray
+    ) -> nk.vqs.VariationalState:
         """Return the variational state after one cycle."""
         r = self.reservoir
         self._calls += 1
@@ -353,7 +361,7 @@ class NQSEngine:
         vec = np.array(self._last.to_array(), dtype=complex)
         return vec / np.linalg.norm(vec)
 
-    def cycle(self, theta: float, z_prev: np.ndarray) -> np.ndarray:
+    def cycle(self, theta: float | np.ndarray, z_prev: np.ndarray) -> np.ndarray:
         state = self.evolve(theta, z_prev)
         if isinstance(state, nk.vqs.MCState):
             if self.n_meas_samples is not None:
@@ -398,13 +406,13 @@ def run_engine(
     """
     r = engine.reservoir
     xs = np.asarray(inputs, dtype=float).ravel()
-    thetas = encoding_angle(xs, a_in=r.a_in, eps=r.eps)
     z = np.zeros(r.n_spins) if z0 is None else np.asarray(z0, dtype=float).copy()
     features = np.empty((xs.size, r.n_features))
     walls = np.empty(xs.size)
-    for k, theta in enumerate(thetas):
+    for k, x in enumerate(xs):
         start = time.perf_counter()
-        features[k] = engine.cycle(float(theta), z)
+        theta = r.angles(x, z)  # one angle per site; equal when a_fb = 0
+        features[k] = engine.cycle(theta if r.a_fb else float(theta[0]), z)
         walls[k] = time.perf_counter() - start
         z = np.clip(features[k, : r.n_spins], -1.0, 1.0)
         if progress is not None:

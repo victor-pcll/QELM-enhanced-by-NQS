@@ -247,6 +247,12 @@ class FeedbackReservoir:
         phi: Azimuthal angle of the encoded state.
         eps: Distance of ``theta`` from the poles.
         pbc: Periodic chain.
+        a_fb: Feedback gain in the encoding angle: site ``i`` is prepared at
+            ``theta_i = theta(x_k) + a_fb <Z_i>_{k-1}`` (see :meth:`angles`).
+            With ``hfb = 0`` the Hamiltonian is the same at every step, and
+            the memory enters only through the initial state.
+        input_encoding: ``"centered"`` uses :func:`encoding_angle`;
+            ``"linear"`` uses ``theta(x) = pi / 2 + a_in x``.
     """
 
     n_spins: int = 8
@@ -258,13 +264,40 @@ class FeedbackReservoir:
     phi: float = 0.0
     eps: float = DEFAULT_EPS
     pbc: bool = False
+    a_fb: float = 0.0
+    input_encoding: str = "centered"
 
     def __post_init__(self) -> None:
         if self.n_spins < 2:
             raise ValueError(f"n_spins must be >= 2, got {self.n_spins}.")
         if self.dt <= 0:
             raise ValueError(f"dt must be > 0, got {self.dt}.")
-        encoding_angle(0.5, a_in=self.a_in, eps=self.eps)
+        if self.input_encoding == "centered":
+            encoding_angle(0.5, a_in=self.a_in, eps=self.eps)
+        elif self.input_encoding != "linear":
+            raise ValueError(f"unknown input_encoding {self.input_encoding!r}")
+        # worst case of |theta - pi/2| over x in [0, 1] and |z| <= 1
+        reach = abs(self.a_fb) + (
+            abs(self.a_in) if self.input_encoding == "linear" else 0.0
+        )
+        if self.input_encoding == "centered":
+            reach += self.a_in * (np.pi - 2 * self.eps) / 2
+        if reach >= np.pi / 2:
+            raise ValueError(
+                "a_in and a_fb can push theta to a pole: keep "
+                "|theta - pi/2| < pi/2 for all inputs and feedbacks."
+            )
+
+    def input_angle(self, x: float | ArrayLike) -> np.ndarray:
+        """Return ``theta(x)`` without feedback."""
+        if self.input_encoding == "linear":
+            return np.pi / 2 + self.a_in * np.asarray(x, dtype=float)
+        return encoding_angle(x, a_in=self.a_in, eps=self.eps)
+
+    def angles(self, x: float, z_prev: ArrayLike) -> np.ndarray:
+        """Return the ``N`` preparation angles ``theta(x) + a_fb z_prev``."""
+        z = np.asarray(z_prev, dtype=float)
+        return np.asarray(self.input_angle(x) + self.a_fb * z, dtype=float)
 
     @property
     def hilbert(self) -> nk.hilbert.Spin:
@@ -327,13 +360,15 @@ class FeedbackReservoir:
         zdiag = self.z_diagonals()
         bonds = np.array(self.edges)
         zz_diag = zdiag[bonds[:, 0]] * zdiag[bonds[:, 1]]
-        thetas = encoding_angle(xs, a_in=self.a_in, eps=self.eps)
         hilbert = self.hilbert
         features = np.empty((xs.size, self.n_features))
-        for k, theta in enumerate(thetas):
-            H = H0 - self.hfb * np.diag(z @ zdiag)
-            energies, vectors = np.linalg.eigh(H)
-            psi0 = product_state(hilbert, theta, self.phi)
+        fixed = self.hfb == 0  # H_0 alone: diagonalize once
+        if fixed:
+            energies, vectors = np.linalg.eigh(H0)
+        for k, x in enumerate(xs):
+            if not fixed:
+                energies, vectors = np.linalg.eigh(H0 - self.hfb * np.diag(z @ zdiag))
+            psi0 = product_state(hilbert, self.angles(x, z), self.phi)
             psi = vectors @ (
                 np.exp(-1j * energies * self.dt) * (vectors.conj().T @ psi0)
             )

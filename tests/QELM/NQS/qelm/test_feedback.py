@@ -190,3 +190,39 @@ def test_sampling_noise_is_seeded_and_bounded() -> None:
     np.testing.assert_array_equal(a, b)
     assert np.all(np.abs(a) <= 1.0)
     assert not np.allclose(a, reservoir.run(xs))
+
+
+def _angle_reservoir(n: int = N, **kwargs: float) -> FeedbackReservoir:
+    # Fixed H_0 (hfb = 0); feedback through the angles theta_i = pi/2 + a_in x
+    # + a_fb <Z_i>_{k-1}.
+    params = {"a_in": 0.1, "a_fb": 0.7, "dt": 1.0} | kwargs
+    return FeedbackReservoir(n_spins=n, hfb=0.0, input_encoding="linear", **params)
+
+
+def test_angle_feedback_step_equals_dense_propagator_of_fixed_h0() -> None:
+    reservoir = _angle_reservoir(4, a_fb=0.5, dt=0.8, a_in=0.3)
+    z0 = np.array([0.2, -0.4, 0.6, 0.1])
+    x = 0.37
+    features = reservoir.run([x], z0=z0)[0]
+    hilbert = reservoir.hilbert
+    H0 = feedback_hamiltonian(hilbert, np.zeros(4), J=1.0, hx=1.0, hfb=0.0).to_dense()
+    angles = np.pi / 2 + 0.3 * x + 0.5 * z0
+    np.testing.assert_allclose(reservoir.angles(x, z0), angles, atol=1e-15)
+    psi = expm(-1j * 0.8 * H0) @ product_state(hilbert, angles, 0.0)
+    z = [_expect(psi, nk.operator.spin.sigmaz(hilbert, i)) for i in range(4)]
+    np.testing.assert_allclose(features[:4], z, atol=1e-12)
+
+
+def test_angle_feedback_creates_memory_and_keeps_the_echo_state_property() -> None:
+    xs = _inputs(1300)
+    reservoir = _angle_reservoir()
+    capacity = memory_capacity(reservoir.run(xs), xs).sum()
+    assert capacity > 1.2  # measured 1.56 (0.04 with a_fb = 0)
+    rng = np.random.default_rng(4)
+    distance = esp_distance(reservoir, xs[:30], rng.uniform(-1, 1, N), -np.ones(N))
+    assert distance[-1] < 1e-2 * distance[0]  # measured ratio 3.0e-4
+
+
+def test_angle_feedback_gain_cannot_reach_the_poles() -> None:
+    with pytest.raises(ValueError, match="pole"):
+        _angle_reservoir(a_fb=1.5)

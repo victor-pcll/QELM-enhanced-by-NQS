@@ -166,3 +166,17 @@ def test_nqs_projected_cycle_follows_ed() -> None:
     # for the standard TDVP on the same cycle (test above)
     assert infidelity < 1e-7
     np.testing.assert_allclose(nqs, ed_features, atol=2e-4)
+
+
+def test_angle_feedback_engines_follow_the_exact_reservoir() -> None:
+    # Fixed H_0, per-site angles pi/2 + a_in x + a_fb <Z_i>: run_engine must
+    # reproduce FeedbackReservoir.run with ED and MPS.
+    reservoir = FeedbackReservoir(
+        n_spins=6, hfb=0.0, a_in=0.1, a_fb=0.7, input_encoding="linear"
+    )
+    xs = _inputs(10)
+    exact = reservoir.run(xs)
+    ed = run_engine(EDEngine(reservoir), xs).features
+    np.testing.assert_allclose(ed, exact, atol=1e-12)
+    mps = run_engine(MPSEngine(reservoir), xs).features
+    np.testing.assert_allclose(mps, exact, atol=1e-5)

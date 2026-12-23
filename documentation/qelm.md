@@ -101,6 +101,37 @@ NQS error after one cycle from the ED state (15 points of the series), divided i
 
 α = 1 is as accurate as α = 4 here (the remaining error comes from the integrator and the shift, not from the expressivity). Over the full series with α = 1 (1300 cycles, 1.9 s per cycle, 40 min): C_STM = 3.137 against 3.143 for ED (−0.2 %), R²(τ) equal to 3 digits, MSE_Z median 5.3e-8, max 2.8e-7. Figure: `angle_regimes_N8.png` in the project files.
 
+#### When does the exact-sum NQS follow ED? (angle feedback, N = 8)
+
+Map of one-cycle errors (6 cycles of the ED series per point, a_in = 0.3, a_fb = 0.7, J = 1, RK4 step 1e-2, shift 1e-5; `characterization/` in the project files):
+
+| h_x \ Δt | 0.25 | 0.5 | 1.0 | 1.5 |
+| --- | --- | --- | --- | --- |
+| 0.25 | 1e-7 / 5e-7 | 5e-6 / 3e-6 | 5e-4 / 1e-5 | 1e-3 / 2e-5 |
+| 0.5 | 5e-7 / 2e-6 | 5e-5 / 1e-5 | 6e-3 / 1e-4 | 2e-2 / 2e-4 |
+| 1.0 | 3e-6 / 4e-6 | 8e-4 / 2e-4 | 7e-2 / 8e-4 | 2e-1 / 8e-4 |
+| 1.5 | 8e-6 / 8e-6 | 1e-3 / 8e-5 | 1e-2 / 4e-4 | 4e-2 / 5e-4 |
+
+(median infidelity per cycle, α = 1 / α = 4). Ratio std(⟨Z_i Z_{i+1}⟩) / rms error at α = 4: above 10³ for h_x Δt ≤ 0.25, 20 to 350 for h_x Δt between 0.5 and 1, 3 to 20 for Δt ≥ 1 with h_x ≥ 1.
+
+Sources of the error (one cycle, 4 points):
+
+- RK4 step: 5e-3 instead of 1e-2 changes nothing (same infidelity to 3 digits).
+- Expressivity: the best RBM, optimized directly on the ED state (300 natural-gradient steps on the infidelity, starting from the TDVP result), reaches 1e-2 (α = 1), 1.2e-3 (α = 2) and below 1e-6 (α ≥ 4) at Δt = h_x = 1. At N = 8, α = 4 has 296 parameters for 256 amplitudes and represents the state almost exactly; the TDVP stays 10 to 1000 times above this bound, so for α ≥ 4 the error is dynamical. At α = 1 and 2 expressivity is part of it.
+- QGT shift: the infidelity scales roughly with the shift (Δt = 0.5, h_x = 0.5, α = 4: 1.0e-4, 1.1e-5, 8.9e-7 for 1e-4, 1e-5, 1e-6). Smaller shifts lower the infidelity but raise the error on the observables (Δt = 0.5, h_x = 1: MSE_Z 4.6e-8, 7.7e-8, 8.0e-7 for 1e-5, 1e-6, 1e-7; at Δt = h_x = 1 the shift 1e-7 gives cycles with infidelity 2e-2). 1e-5 is the best shift for the features; the SVD solver gives the same results as Cholesky.
+- Encoding: at Δt = h_x = 0.5, α = 1, the infidelity stays between 1.5e-5 and 6e-5 for a_in from 0.1 to 0.7 and a_fb of 0.3 or 0.7; the encoding mostly changes the ED memory (C_STM 2.73 to 3.18).
+
+Full series (1300 cycles) against ED:
+
+| Δt, h_x, a_in, α | std / error ⟨ZZ⟩ | C_STM NQS | C_STM ED | Loss |
+| --- | --- | --- | --- | --- |
+| 1, 1, 0.1, 4 | 4 | 1.348 | 2.498 | 46 % |
+| 0.5, 1, 0.3, 4 | 66 | 3.018 | 3.082 | 2.1 % |
+| 1, 0.25, 0.3, 1 | 580 | 3.130 | 3.179 | 1.5 % |
+| 0.5, 0.5, 0.3, 1 | 1700 | 3.137 | 3.143 | 0.2 % |
+
+Replacing the NQS error by Gaussian noise of the same size in ED overestimates the loss (2.99 predicted at Δt = h_x = 0.5, 3.137 measured): the NQS error is a smooth bias, not noise. The ratio of the feature spread to the NQS error orders the losses: below 1 % above a ratio of about 10³, a few per cent between 50 and 600, about half the memory at 4.
+
 ### ED, MPS and NQS engines
 
 `QELM.NQS.qelm.feedback_engines` runs the same cycle with three engines, and `run_engine(engine, inputs)` drives any of them through the loop (feeding back its own `⟨Z_i⟩`) and records the wall time of each cycle:

@@ -87,6 +87,20 @@ Noise on the features (ED, `run(noise=σ)`, 3 seeds, ridge 1e-8):
 
 The angle feedback stores more memory without noise but loses it at σ = 1e-4 already; with 10⁶ measurement shots (σ = 1e-3) it keeps 1.01, against 1.55 for the feedback in H.
 
+A regime where the NQS keeps the memory (ED scan of 64 points: a_in ∈ {0.1, 0.3, 0.5, 0.7}, a_fb ∈ {0.3, 0.5, 0.7, 0.9}, Δt ∈ {0.5, 1}, h_x ∈ {0.5, 1}, ranked by C_STM at σ = 1e-3): **Δt = 0.5, h_x = 0.5, a_in = 0.3, a_fb = 0.7**. ED: C_STM = 3.143 (σ = 0), 2.148 (σ = 1e-3, against 1.552 for the feedback in H), Lipschitz constant 0.854 (median) and 0.863 (max), ESP distance 4e-3 after 30 cycles. The features vary more (std of ⟨Z_i⟩ 0.19, of ⟨Z_i Z_{i+1}⟩ 0.039, against 0.07 and 0.005 at Δt = 1, h_x = 1, a_in = 0.1), and the shorter, less entangling evolution makes the RBM error smaller.
+
+NQS error after one cycle from the ED state (15 points of the series), divided into the std of the features:
+
+| Δt, h_x, a_in, α | rms error ⟨Z⟩ | rms error ⟨ZZ⟩ | std / error ⟨Z⟩ | std / error ⟨ZZ⟩ | s per cycle |
+| --- | --- | --- | --- | --- | --- |
+| 1, 1, 0.1, 4 | 4.4e-4 | 5.1e-4 | 117 | 4 | 6.7 |
+| 0.5, 1, 0.3, 4 | 2.0e-4 | 2.9e-4 | 932 | 78 | 3.2 |
+| 0.5, 0.5, 0.3, 4 | 1.0e-4 | 3.6e-5 | 1870 | 1062 | 3.3 |
+| 0.5, 0.5, 0.3, 2 | 8.7e-5 | 3.2e-5 | 2216 | 1209 | 2.2 |
+| 0.5, 0.5, 0.3, 1 | 7.9e-5 | 2.2e-5 | 2435 | 1738 | 1.6 |
+
+α = 1 is as accurate as α = 4 here (the remaining error comes from the integrator and the shift, not from the expressivity). Over the full series with α = 1 (1300 cycles, 1.9 s per cycle, 40 min): C_STM = 3.137 against 3.143 for ED (−0.2 %), R²(τ) equal to 3 digits, MSE_Z median 5.3e-8, max 2.8e-7. Figure: `angle_regimes_N8.png` in the project files.
+
 ### ED, MPS and NQS engines
 
 `QELM.NQS.qelm.feedback_engines` runs the same cycle with three engines, and `run_engine(engine, inputs)` drives any of them through the loop (feeding back its own `⟨Z_i⟩`) and records the wall time of each cycle:
